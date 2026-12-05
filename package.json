@@ -4,7 +4,7 @@
   "description": "Declarative feature flag observation component for Web Components. Server-side flag evaluation, reactive browser-side surface via wc-bindable-protocol.",
   "type": "module",
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "sideEffects": [
     "./dist/registerComponents.js",
@@ -59,8 +59,8 @@
     "framework-agnostic"
   ],
   "dependencies": {
-    "@wc-bindable/core": "^0.10.0",
-    "@wc-bindable/remote": "^0.10.0"
+    "@wc-bindable/core": "^0.14.0",
+    "@wc-bindable/remote": "^0.14.0"
   },
   "peerDependencies": {
     "@launchdarkly/node-server-sdk": "^9.0.0",

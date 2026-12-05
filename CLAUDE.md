@@ -195,7 +195,7 @@ Consumers access flags by dotted path: `values.flags.new_checkout_flow.enabled`.
 - **Transport failures** are handled one layer up by `<auth0-session>`; the last-known flag map is retained until a fresh session lights up.
 - **Precondition violations** (missing provider, dispose-after-use) throw synchronously.
 
-### JSON-only wire (`@wc-bindable/remote` ^0.10) — do not "simplify" these
+### JSON-only wire (`@wc-bindable/remote` 0.10 and later) — do not "simplify" these
 
 Since remote 0.10 both proxies validate values as strict JSON instead of coercing them through `JSON.stringify`: a non-JSON property value is dropped from `update` and listed in `getterFailures` on `sync` (which reads `core[name]` directly, bypassing any declaration `getter`), and a non-JSON `invoke` argument rejects with `WC_BINDABLE_INVALID_JSON_VALUE` before sending. Three places exist only because of this:
 

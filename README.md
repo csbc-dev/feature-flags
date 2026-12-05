@@ -98,10 +98,10 @@ Any transport-layer dependency already comes from `@csbc-dev/auth0` (via `@wc-bi
 
 ### `@wc-bindable/*` versions
 
-`@csbc-dev/feature-flags` depends on `@wc-bindable/core` / `@wc-bindable/remote` `^0.10.0`. Keep the session side (`@csbc-dev/auth0`, or whatever creates the `RemoteCoreProxy` that `<feature-flags>` observes) and the server's `RemoteShellProxy` on the same 0.10 line:
+`@csbc-dev/feature-flags` depends on `@wc-bindable/core` / `@wc-bindable/remote` `^0.14.0` and needs Node.js 22 or later, as they do. Keep the session side (`@csbc-dev/auth0`, or whatever creates the `RemoteCoreProxy` that `<feature-flags>` observes) and the server's `RemoteShellProxy` on 0.10 or later: from 0.10 on the wire format is the same, and upstream tests the published 0.10.0 against its current release in both directions. Prefer the same release on both sides all the same: 0.13 fixed two ways for a peer to end the server process.
 
 - **The session proxy must come from `@wc-bindable/remote` 0.7 or later.** `<feature-flags>` replays the proxy's current values through `@wc-bindable/core`'s `bind()`, which (since core 0.7) detects them with the `in` operator; a `RemoteCoreProxy` answers that only from 0.7 on. Against an older proxy, a snapshot that synced before `<feature-flags>` attached is not replayed.
-- **Remote 0.10 carries JSON values only** and rejects anything else instead of coercing it. This package is built for that: `identify()` attrs must be JSON (see [Identity](#identity)), flag values are normalized (see [Schema-less design](#schema-less-design)), and `error` travels as a plain object (see [Error contract](#error-contract)).
+- **Remote carries JSON values only (since 0.10)** and rejects anything else instead of coercing it. This package is built for that: `identify()` attrs must be JSON (see [Identity](#identity)), flag values are normalized (see [Schema-less design](#schema-less-design)), and `error` travels as a plain object (see [Error contract](#error-contract)).
 - **`FlagsCore.error` is a `FlagsErrorInfo` (`{ name, message, code? }`), not an `Error`.** Server-side code that read `core.error` — or the Core's own `feature-flags:error` event — as an `Error` instance (`instanceof Error`, `.stack`, `.cause`) must switch to these fields, or read the instance from `core.originalError` (see [Logging the original error on the server](#logging-the-original-error-on-the-server)). The browser-side `<feature-flags>.error` is still `Error | null`.
 
 ## Server setup (Flagsmith)

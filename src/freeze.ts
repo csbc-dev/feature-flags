@@ -246,7 +246,7 @@ function _describeBuiltIn(name: string): string {
 /**
  * Deepest nesting of objects / arrays a flag map may have, the map itself
  * counting as level 1 — the same count, and the same default, as
- * `@wc-bindable/remote` 0.10's `maxDepth` (`DEFAULT_WIRE_MAX_DEPTH`, not
+ * `@wc-bindable/remote`'s `maxDepth` (`DEFAULT_WIRE_MAX_DEPTH`, 256 since 0.10, not
  * exported by the package): `RemoteShellProxy` validates the whole `flags`
  * value against it before sending, and one value past the limit makes it
  * drop the ENTIRE `flags` update (and list `flags` in `getterFailures` on

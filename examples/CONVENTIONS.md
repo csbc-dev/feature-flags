@@ -252,7 +252,7 @@ This example is held to `@wcstack/state`'s own five rules. It MUST be:
 
    Because **neither** module reaches a bare specifier, the page needs no
    `importmap` at all. The bundled `@wc-bindable/*` is the version the published
-   package depends on (`@wc-bindable/*` `^0.10.0` → `0.10.x`, resolved from the
+   package depends on (`@wc-bindable/*` `^0.14.0` → `0.14.x`, resolved from the
    repo-root install when `build:shared` runs), so the local transport and the
    CDN Shell agree on the wire/protocol version. The CDN Shell may resolve a
    separate module instance of `@wc-bindable/*`; that is fine — the Shell binds

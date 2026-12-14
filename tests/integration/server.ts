@@ -219,6 +219,7 @@ export function startServer(port: number): Promise<{
       ws.on("close", () => {
         sessions.delete(sessionId);
         void core.dispose();
+        provider.dispose();
       });
     });
 

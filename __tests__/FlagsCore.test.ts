@@ -5,6 +5,7 @@ import { isJsonValue } from "@wc-bindable/remote";
 import { FlagsCore } from "../src/core/FlagsCore";
 import { __resetDroppedValueWarnings } from "../src/freeze";
 import { InMemoryFlagProvider } from "../src/providers/InMemoryFlagProvider";
+import { PROVIDER_FAILURE_MESSAGE } from "../src/raiseError";
 import type { FlagIdentity, FlagMap, FlagProvider, UserContextLike } from "../src/types";
 
 const USER: UserContextLike = {
@@ -88,7 +89,7 @@ describe("FlagsCore", () => {
   });
 
   describe("identify", () => {
-    it("rejects empty userId synchronously via a thrown error", async () => {
+    it("rejects an empty userId", async () => {
       const core = new FlagsCore({ provider: new InMemoryFlagProvider() });
       await expect(core.identify("")).rejects.toThrow(/`userId` is required/);
     });
@@ -137,7 +138,7 @@ describe("FlagsCore", () => {
       const core = new FlagsCore({ provider: p });
       const events = eventRecorder(core);
       await core.identify("alice");
-      expect(core.error?.message).toBe("network down");
+      expect(core.originalError?.message).toBe("network down");
       expect(core.identified).toBe(false);
       expect(core.loading).toBe(false);
       const errEvents = events.filter((e) => e.type === "feature-flags:error" && e.detail);
@@ -156,7 +157,7 @@ describe("FlagsCore", () => {
       const core = new FlagsCore({ provider: p });
       await core.identify("alice");
       expect(core.error).not.toBeInstanceOf(Error);
-      expect(core.error).toEqual({ name: "Error", message: "network down" });
+      expect(core.error).toEqual({ name: "Error", message: PROVIDER_FAILURE_MESSAGE });
       expect(Object.keys(core.error!)).toEqual(["name", "message"]);
       expect(Object.isFrozen(core.error)).toBe(true);
       expect(isJsonValue(core.error)).toBe(true);
@@ -170,7 +171,7 @@ describe("FlagsCore", () => {
       });
       const core = new FlagsCore({ provider: p });
       await core.identify("alice");
-      expect(core.error).toEqual({ name: "TypeError", message: "connect refused", code: "ECONNREFUSED" });
+      expect(core.error).toEqual({ name: "TypeError", message: PROVIDER_FAILURE_MESSAGE, code: "ECONNREFUSED" });
       expect(isJsonValue(core.error)).toBe(true);
     });
 
@@ -180,17 +181,18 @@ describe("FlagsCore", () => {
       });
       const core = new FlagsCore({ provider: p });
       await core.identify("alice");
-      expect(core.error).toEqual({ name: "Error", message: "http" });
+      expect(core.error).toEqual({ name: "Error", message: PROVIDER_FAILURE_MESSAGE });
       expect("code" in core.error!).toBe(false);
     });
 
-    it("describes non-Error provider rejections the way `new Error(String(err))` did", async () => {
+    it("publishes a non-Error provider rejection like any other", async () => {
       const p = makeStubProvider({
         async identify() { throw "string-failure"; },
       });
       const core = new FlagsCore({ provider: p });
       await core.identify("alice");
-      expect(core.error).toEqual({ name: "Error", message: "string-failure" });
+      expect(core.error).toEqual({ name: "Error", message: PROVIDER_FAILURE_MESSAGE });
+      expect(core.originalError?.message).toBe("string-failure");
       expect(Object.isFrozen(core.error)).toBe(true);
     });
 
@@ -214,7 +216,7 @@ describe("FlagsCore", () => {
       await core.identify("bob");
       expect(core.flags).toEqual({});
       expect(core.identified).toBe(false);
-      expect(core.error?.message).toBe("boom");
+      expect(core.originalError?.message).toBe("boom");
       expect(core.loading).toBe(false);
     });
 
@@ -236,7 +238,7 @@ describe("FlagsCore", () => {
       await core.identify("alice");
       expect(core.flags).toEqual({});
       expect(core.identified).toBe(false);
-      expect(core.error?.message).toBe("boom");
+      expect(core.originalError?.message).toBe("boom");
       // One flags-changed event fired with an empty map — the
       // invariant-restoring publish.
       expect(events).toEqual([{}]);
@@ -259,12 +261,13 @@ describe("FlagsCore", () => {
       const core = new FlagsCore({
         provider: p,
         userContext: { sub: "alice" } as UserContextLike,
+        allowIdentify: true,
       });
 
       // Manual identify("bob") — userContext is NOT used here.
       await core.identify("bob");
       expect(core.identified).toBe(false);
-      expect(core.error?.message).toBe("bob-boom");
+      expect(core.originalError?.message).toBe("bob-boom");
 
       await core.reload();
       // reload must have retried BOB, not rolled back to ALICE.
@@ -302,7 +305,7 @@ describe("FlagsCore", () => {
       // bob's flags without a matching identify cycle.
       //
       // With the fix, reload() sees `!_identified && currentIdentity`
-      // and routes through `_doIdentify(bob)` instead — so bob's
+      // and runs an identify cycle for bob instead — so bob's
       // flags only land after a FULL identify cycle, and the
       // invariant holds throughout.
       const identify = vi.fn()
@@ -333,7 +336,7 @@ describe("FlagsCore", () => {
       const core = new FlagsCore({ provider: p });
       await core.identify("alice");
       expect(core.identified).toBe(true);
-      expect(core.error?.message).toBe("subscribe-failed");
+      expect(core.originalError?.message).toBe("subscribe-failed");
     });
 
     it("wraps non-Error subscription failures", async () => {
@@ -342,7 +345,7 @@ describe("FlagsCore", () => {
       });
       const core = new FlagsCore({ provider: p });
       await core.identify("alice");
-      expect(core.error?.message).toBe("42");
+      expect(core.originalError?.message).toBe("42");
     });
 
     it("a later identify cancels the in-flight earlier one (generation guard)", async () => {
@@ -443,7 +446,7 @@ describe("FlagsCore", () => {
       const identify = vi.fn(async () => ({}));
       const p = makeStubProvider({ identify });
       const core = new FlagsCore({ provider: p, userContext: USER });
-      await core.identify("alice");
+      await core.ensureIdentified();
       await core.ensureIdentified();
       expect(identify).toHaveBeenCalledTimes(1);
     });
@@ -520,7 +523,7 @@ describe("FlagsCore", () => {
       const core = new FlagsCore({ provider: p });
       await core.identify("alice");
       await core.reload();
-      expect(core.error?.message).toBe("reload-failed");
+      expect(core.originalError?.message).toBe("reload-failed");
       expect(core.loading).toBe(false);
     });
 
@@ -529,7 +532,7 @@ describe("FlagsCore", () => {
       const core = new FlagsCore({ provider: p });
       await core.identify("alice");
       await core.reload();
-      expect(core.error?.message).toBe("str");
+      expect(core.originalError?.message).toBe("str");
     });
 
     it("superseded reload results are discarded", async () => {
@@ -715,18 +718,36 @@ describe("FlagsCore", () => {
   });
 
   describe("dispose", () => {
-    it("tears down subscription + calls provider.dispose", async () => {
+    it("ends the subscription and leaves the provider alone", async () => {
       const unsub = vi.fn();
-      const dispose = vi.fn(async () => {});
-      const p = makeStubProvider({
-        subscribe: () => unsub,
-        dispose,
-      });
+      const p = makeStubProvider({ subscribe: () => unsub });
       const core = new FlagsCore({ provider: p });
       await core.identify("alice");
       await core.dispose();
       expect(unsub).toHaveBeenCalledTimes(1);
-      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(p.calls.dispose).toBe(0);
+    });
+
+    it("one connection closing does not affect another on the same provider", async () => {
+      // The provider is shared by every connection (README server setup).
+      // Core.dispose() used to dispose it, which ended updates for everybody
+      // still connected and failed everybody who came after.
+      const p = new InMemoryFlagProvider({ flags: [{ key: "x", defaultValue: 1 }] });
+      const leaving = new FlagsCore({ provider: p });
+      const staying = new FlagsCore({ provider: p });
+      await leaving.identify("alice");
+      await staying.identify("bob");
+
+      await leaving.dispose();
+      p.setFlag("x", 2);
+      expect(leaving.flags).toEqual({ x: 1 });
+      expect(staying.flags).toEqual({ x: 2 });
+      await staying.reload();
+      expect(staying.error).toBeNull();
+
+      const late = new FlagsCore({ provider: p });
+      await late.identify("carol");
+      expect(late.flags).toEqual({ x: 2 });
     });
 
     it("tolerates a throwing unsub during dispose", async () => {
@@ -738,30 +759,16 @@ describe("FlagsCore", () => {
       await expect(core.dispose()).resolves.toBeUndefined();
     });
 
-    it("tolerates a throwing provider.dispose", async () => {
-      const p = makeStubProvider({
-        async dispose() { throw new Error("bad dispose"); },
-      });
-      const core = new FlagsCore({ provider: p });
-      await expect(core.dispose()).resolves.toBeUndefined();
-    });
-
-    it("works when provider has no dispose()", async () => {
-      const p = { identify: async () => ({}), subscribe: () => () => {}, reload: async () => ({}) } as FlagProvider;
-      const core = new FlagsCore({ provider: p });
-      await expect(core.dispose()).resolves.toBeUndefined();
-    });
-
     it("a second dispose is a no-op", async () => {
-      const dispose = vi.fn(async () => {});
-      const p = makeStubProvider({ dispose });
-      const core = new FlagsCore({ provider: p });
+      const unsub = vi.fn();
+      const core = new FlagsCore({ provider: makeStubProvider({ subscribe: () => unsub }) });
+      await core.identify("alice");
       await core.dispose();
       await core.dispose();
-      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(unsub).toHaveBeenCalledTimes(1);
     });
 
-    it("identify/reload after dispose throw", async () => {
+    it("identify/reload after dispose reject", async () => {
       const core = new FlagsCore({ provider: new InMemoryFlagProvider() });
       await core.dispose();
       await expect(core.identify("alice")).rejects.toThrow(/disposed/);
@@ -774,35 +781,40 @@ describe("FlagsCore", () => {
       await expect(core.dispose()).resolves.toBeUndefined();
     });
 
-    it("awaits in-flight provider calls before tearing the provider down", async () => {
-      // Regression guard: dispose() must `Promise.allSettled` the
-      // outstanding provider promises so a late-resolving identify()
-      // does not land on an already-disposed Provider. We hold the
-      // identify() promise deliberately pending, kick dispose(), and
-      // verify that dispose only completes AFTER identify resolves.
-      let releaseIdentify!: (value: FlagMap) => void;
-      const identifyGate = new Promise<FlagMap>((resolve) => { releaseIdentify = resolve; });
-      const events: string[] = [];
+    it("does not wait for a provider call that never answers", async () => {
+      // dispose() used to await every call in flight BEFORE unsubscribing,
+      // so one hung request kept the subscription (and its polling) alive
+      // for good.
+      const unsub = vi.fn();
       const p = makeStubProvider({
-        async identify() {
-          const value = await identifyGate;
-          events.push("identify-resolved");
-          return value;
-        },
-        async dispose() { events.push("dispose-called"); },
+        subscribe: () => unsub,
+        reload: () => new Promise<FlagMap>(() => {}),
       });
       const core = new FlagsCore({ provider: p });
-      const identifyPromise = core.identify("alice");
-      // Yield once so the awaited identify enters _inFlight.
-      await Promise.resolve();
-      const disposePromise = core.dispose();
-      // Release the in-flight provider call AFTER dispose has begun.
-      releaseIdentify({ x: true });
-      await disposePromise;
-      await identifyPromise.catch(() => {});
-      // identify must resolve before provider.dispose() runs — the
-      // `Promise.allSettled([..._inFlight])` line gates it.
-      expect(events).toEqual(["identify-resolved", "dispose-called"]);
+      await core.identify("alice");
+      void core.reload();
+      expect(core.loading).toBe(true);
+
+      await core.dispose();
+      expect(unsub).toHaveBeenCalledTimes(1);
+      expect(core.loading).toBe(false);
+    });
+
+    it("an identify that answers after dispose is discarded and not subscribed", async () => {
+      let answer!: (value: FlagMap) => void;
+      const subscribe = vi.fn(() => () => {});
+      const p = makeStubProvider({
+        identify: () => new Promise<FlagMap>((resolve) => { answer = resolve; }),
+        subscribe,
+      });
+      const core = new FlagsCore({ provider: p });
+      const identify = core.identify("alice");
+      await core.dispose();
+      answer({ x: true });
+      await identify;
+      expect(core.flags).toEqual({});
+      expect(core.identified).toBe(false);
+      expect(subscribe).not.toHaveBeenCalled();
     });
   });
 
@@ -880,7 +892,7 @@ describe("FlagsCore", () => {
         events.push((e as CustomEvent).detail);
       });
       await core.identify("alice");
-      await core.identify("bob");
+      await core.identify("alice");
       expect(events).toEqual([true]);
     });
 
@@ -924,7 +936,7 @@ describe("FlagsCore", () => {
       await core.identify("alice");
       expect(core.loading).toBe(false);
       expect(core.identified).toBe(false);
-      expect(core.error?.message).toMatch(/sync identify boom/);
+      expect(core.originalError?.message).toMatch(/sync identify boom/);
     });
 
     it("clears `loading` when provider.reload throws synchronously", async () => {
@@ -943,7 +955,7 @@ describe("FlagsCore", () => {
       throwOnReload = true;
       await core.reload();
       expect(core.loading).toBe(false);
-      expect(core.error?.message).toMatch(/sync reload boom/);
+      expect(core.originalError?.message).toMatch(/sync reload boom/);
     });
   });
 
@@ -999,7 +1011,7 @@ describe("FlagsCore", () => {
       expect(original.cause).toBe(err.cause);
       expect(original.requestId).toBe("REQ-7f3a");
       // …while the published value stays the frozen plain reduction.
-      expect(core.error).toEqual({ name: "FlagServiceError", message: "upstream refused", code: "ECONNREFUSED" });
+      expect(core.error).toEqual({ name: "FlagServiceError", message: PROVIDER_FAILURE_MESSAGE, code: "ECONNREFUSED" });
       expect(isJsonValue(core.error)).toBe(true);
     });
 
@@ -1013,7 +1025,7 @@ describe("FlagsCore", () => {
       const core = new FlagsCore({ provider: p });
       await core.identify("alice");
       expect(core.originalError).toBe(err);
-      expect(core.error?.message).toBe("sync identify boom");
+      expect(core.originalError?.message).toBe("sync identify boom");
     });
 
     it("reload rejection: the provider's own instance", async () => {
@@ -1023,7 +1035,7 @@ describe("FlagsCore", () => {
       expect(core.originalError).toBeNull();
       await core.reload();
       expect(core.originalError).toBe(err);
-      expect(core.error?.message).toBe("reload-failed");
+      expect(core.originalError?.message).toBe("reload-failed");
       expect(core.identified).toBe(true);
     });
 
@@ -1046,7 +1058,7 @@ describe("FlagsCore", () => {
       await core.identify("alice");
       expect(core.identified).toBe(true);
       expect(core.originalError).toBe(err);
-      expect(core.error?.message).toBe("subscribe-failed");
+      expect(core.originalError?.message).toBe("subscribe-failed");
     });
 
     it.each([
@@ -1055,7 +1067,7 @@ describe("FlagsCore", () => {
       ["null", null, "null"],
       ["undefined", undefined, "undefined"],
       ["a plain object", { message: "plain" }, "[object Object]"],
-    ])("a non-Error throw (%s) becomes an Error with the same name / message `error` describes", async (_label, thrown, message) => {
+    ])("a non-Error throw (%s) becomes an Error that reads the way String() does", async (_label, thrown, message) => {
       const core = new FlagsCore({ provider: makeStubProvider({ async identify() { throw thrown; } }) });
       await core.identify("alice");
 
@@ -1067,7 +1079,7 @@ describe("FlagsCore", () => {
       expect(typeof original?.stack).toBe("string");
       expect(original && "cause" in original).toBe(false);
       // A throw of `null` / `undefined` is still a failure, never a clear.
-      expect(core.error).toEqual({ name: original?.name, message: original?.message });
+      expect(core.error).toEqual({ name: "Error", message: PROVIDER_FAILURE_MESSAGE });
     });
 
     it("is set before feature-flags:error is dispatched, and clears with `error`", async () => {
@@ -1082,7 +1094,7 @@ describe("FlagsCore", () => {
       await core.identify("alice"); // starts by clearing the slot, then succeeds
 
       expect(seen).toEqual([
-        { detail: { name: "FlagServiceError", message: "upstream refused", code: "ECONNREFUSED" }, original: err },
+        { detail: { name: "FlagServiceError", message: PROVIDER_FAILURE_MESSAGE, code: "ECONNREFUSED" }, original: err },
         { detail: null, original: null },
       ]);
       expect(seen[0].original).toBe(err);
@@ -1138,11 +1150,12 @@ describe("FlagsCore", () => {
       expect(core.originalError).toBeNull();
     });
 
-    it("a precondition violation throws without touching it", async () => {
+    it("a precondition violation rejects without touching it", async () => {
       const err = providerError();
       const core = new FlagsCore({ provider: makeStubProvider({ async identify() { throw err; } }) });
       await core.identify("alice");
       await expect(core.identify("")).rejects.toThrow(/`userId` is required/);
+      await expect(core.identify("alice", "admin" as never)).rejects.toThrow(/`attrs` must be an object/);
       expect(core.originalError).toBe(err);
       await core.dispose();
       await expect(core.reload()).rejects.toThrow(/disposed/);
@@ -1156,7 +1169,7 @@ describe("FlagsCore", () => {
     // the `catch` itself — `identify()` rejected with `loading` stuck at
     // `true`, and `reload()` / a `subscribe` throw rejected with `error`
     // never set.
-    const FALLBACK = { name: "Error", message: "unserializable error value" };
+    const FALLBACK = { name: "Error", message: PROVIDER_FAILURE_MESSAGE };
 
     /** Thrown values `String()` (or `instanceof`) throws on. A fresh one per call. */
     const UNSTRINGIFIABLE: Array<[string, () => unknown]> = [
@@ -1262,7 +1275,7 @@ describe("FlagsCore", () => {
     }
 
     describe.each(PATHS)("%s", (_path, path) => {
-      it.each(UNSTRINGIFIABLE)("%s: `error` and `originalError` read \"unserializable error value\"", async (_label, make) => {
+      it.each(UNSTRINGIFIABLE)("%s: `originalError` reads \"unserializable error value\"", async (_label, make) => {
         const thrown = make();
         expect(() => String(thrown)).toThrow(); // the premise
         const core = await runAndExpectFallback(path, thrown);
@@ -1270,7 +1283,7 @@ describe("FlagsCore", () => {
         // argument, which a revoked Proxy refuses.
         expect(core.originalError === thrown).toBe(false);
         expect(core.originalError?.name).toBe(FALLBACK.name);
-        expect(core.originalError?.message).toBe(FALLBACK.message);
+        expect(core.originalError?.message).toBe("unserializable error value");
         expect(core.originalError && "cause" in core.originalError).toBe(false);
       });
 
@@ -1284,7 +1297,6 @@ describe("FlagsCore", () => {
     it("a bare symbol is still described by String(), not replaced", async () => {
       const core = new FlagsCore({ provider: makeStubProvider({ async identify() { throw Symbol("bare"); } }) });
       await core.identify("alice");
-      expect(core.error).toEqual({ name: "Error", message: "Symbol(bare)" });
       expect(core.originalError?.message).toBe("Symbol(bare)");
       expect(core.loading).toBe(false);
     });
@@ -1308,7 +1320,7 @@ describe("FlagsCore", () => {
   });
 
   describe("a flag map that cannot be read — never thrown, never left loading", () => {
-    // Regression: `_doIdentify` published the provider's map outside its
+    // Regression: the identify cycle published the provider's map outside its
     // `try`, so a map `deepCloneAndFreeze` throws on made `identify()`
     // reject with `loading` stuck at `true` and `error` unset; a pushed one
     // threw into the provider's fan-out and was lost without an `error`.
@@ -1505,7 +1517,13 @@ describe("FlagsCore", () => {
         expect(core.identified).toBe(scenario.committed);
         expect(core.flags).toEqual(scenario.committed ? COMMITTED : {});
         expect(core.originalError).toBeInstanceOf(Error);
-        expect(core.error).toEqual({ name: core.originalError!.name, message: core.originalError!.message });
+        // Ours (`null` / `undefined` are "not an object of flags") reach the
+        // browser as they are; what a trap threw does not.
+        const own = /a flag map must be an object of flags/.test(core.originalError!.message);
+        expect(core.error).toEqual({
+          name: core.originalError!.name,
+          message: own ? core.originalError!.message : PROVIDER_FAILURE_MESSAGE,
+        });
         expect(Object.isFrozen(core.error)).toBe(true);
         expect(isJsonValue(core.error)).toBe(true);
         expect(isJsonValue(core.flags)).toBe(true);
@@ -1622,7 +1640,7 @@ describe("FlagsCore", () => {
       });
       await core.identify("alice");
       expect(core.originalError).toBe(trap);
-      expect(core.error).toEqual({ name: "TypeError", message: "flag store closed", code: "ESTORECLOSED" });
+      expect(core.error).toEqual({ name: "TypeError", message: PROVIDER_FAILURE_MESSAGE, code: "ESTORECLOSED" });
     });
 
     it("a reload retries the identify, and a readable map then commits", async () => {
@@ -1697,7 +1715,7 @@ describe("FlagsCore", () => {
       // would treat alice→alice as a no-op and miss the drift.
       const identify = vi.fn(async (id: FlagIdentity) => ({ u: id.userId }));
       const p = makeStubProvider({ identify });
-      const core = new FlagsCore({ provider: p, userContext: USER });
+      const core = new FlagsCore({ provider: p, userContext: USER, allowIdentify: true });
       await core.ensureIdentified();
       expect(identify).toHaveBeenCalledTimes(1);
 
@@ -1710,6 +1728,19 @@ describe("FlagsCore", () => {
       await core.updateUserContext(USER);
       expect(identify).toHaveBeenCalledTimes(3);
       expect(core.flags).toEqual({ u: USER.sub });
+    });
+
+    it("re-identifies when only the traits were overridden", async () => {
+      // The user id matched, so comparing ids alone left `roles: ["owner"]`
+      // in place for the rest of the session.
+      const identify = vi.fn(async (id: FlagIdentity) => ({ roles: id.attrs?.roles as string[] }) as FlagMap);
+      const core = new FlagsCore({ provider: makeStubProvider({ identify }), userContext: USER, allowIdentify: true });
+      await core.ensureIdentified();
+      await core.identify(USER.sub, { roles: ["owner"] });
+      expect(core.flags).toEqual({ roles: ["owner"] });
+
+      await core.updateUserContext({ ...USER });
+      expect(core.flags).toEqual({ roles: USER.roles });
     });
   });
 });

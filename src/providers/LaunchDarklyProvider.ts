@@ -2,6 +2,7 @@ import type {
   FlagIdentity,
   FlagMap,
   FlagProvider,
+  FlagSubscriptionHealth,
   FlagUnsubscribe,
   FlagValue,
   LaunchDarklyContext,
@@ -10,8 +11,9 @@ import type {
 } from "../types.js";
 import { raiseError } from "../raiseError.js";
 import { deepCloneAndFreeze } from "../freeze.js";
-import { identityKey, stableStringify } from "./_identityKey.js";
-import { assertFiniteNonNegative, assertFinitePositive } from "./_validate.js";
+import { createSubscriber, deliver, type SubscriberEntry } from "./_fanOut.js";
+import { identityKey } from "./_identityKey.js";
+import { assertFiniteNonNegative, assertFinitePositive, MAX_TIMER_SECONDS } from "./_validate.js";
 
 const DEFAULT_INIT_TIMEOUT_MS = 5_000;
 
@@ -41,13 +43,8 @@ interface LDFlagsStateLike {
   allValues?(): Record<string, unknown>;
 }
 
-interface SubscriberEntry {
-  onChange: (next: FlagMap) => void;
-}
-
 interface LDBucket {
   identity: FlagIdentity;
-  lastSerialized: string;
   subscribers: Set<SubscriberEntry>;
   /**
    * Guard against stacking overlapping evaluations for the same bucket.
@@ -60,6 +57,8 @@ interface LDBucket {
    */
   inFlight: Promise<void> | null;
   pending: boolean;
+  /** The last update could not be evaluated for this identity (and was logged). */
+  failing: boolean;
 }
 
 /**
@@ -122,10 +121,16 @@ export class LaunchDarklyProvider implements FlagProvider {
     // — `Math.max(1, NaN)` propagates NaN to the SDK, and `0` is
     // ambiguous (treated as "no timeout" by some SDK versions).
     if (options.pollInterval !== undefined) {
-      assertFiniteNonNegative("LaunchDarklyProvider", "pollInterval", options.pollInterval);
+      assertFiniteNonNegative("LaunchDarklyProvider", "pollInterval", options.pollInterval, MAX_TIMER_SECONDS);
     }
     if (options.initializationTimeoutMs !== undefined) {
-      assertFinitePositive("LaunchDarklyProvider", "initializationTimeoutMs", options.initializationTimeoutMs);
+      // Whole seconds reach the SDK (see `_getClient`), hence this maximum.
+      assertFinitePositive(
+        "LaunchDarklyProvider",
+        "initializationTimeoutMs",
+        options.initializationTimeoutMs,
+        MAX_TIMER_SECONDS * 1000,
+      );
     }
     this._options = options;
   }
@@ -139,6 +144,9 @@ export class LaunchDarklyProvider implements FlagProvider {
     identity: FlagIdentity,
     onChange: (next: FlagMap) => void,
     initial?: FlagMap,
+    // Accepted to match {@link FlagProvider}, and never called: the SDK
+    // reconnects a broken stream by itself and only logs it.
+    onHealth?: FlagSubscriptionHealth,
   ): FlagUnsubscribe {
     if (this._disposed) {
       raiseError("LaunchDarklyProvider: cannot subscribe on a disposed provider.");
@@ -148,22 +156,14 @@ export class LaunchDarklyProvider implements FlagProvider {
     if (!bucket) {
       bucket = {
         identity,
-        // Seed the change-detection baseline with the caller-supplied
-        // initial snapshot. When omitted, the sentinel falls through
-        // and the first `update`-driven re-evaluation acts as the
-        // initial push — same ordering semantics as UnleashProvider.
-        lastSerialized: initial !== undefined ? stableStringify(initial) : "__INIT__",
         subscribers: new Set(),
         inFlight: null,
         pending: false,
+        failing: false,
       };
       this._buckets.set(key, bucket);
     }
-    // NB: once a bucket exists, its `lastSerialized` is authoritative.
-    // A later subscriber's `initial` is ignored for the same reason as
-    // UnleashProvider/FlagsmithProvider — see the comments there.
-
-    const entry: SubscriberEntry = { onChange };
+    const entry = createSubscriber(onChange, initial, onHealth);
     bucket.subscribers.add(entry);
 
     return () => {
@@ -183,8 +183,10 @@ export class LaunchDarklyProvider implements FlagProvider {
     // flush via LD's operational tools) rather than spam `reload()`.
     const client = await this._getClient();
     const map = await this._evaluate(client, identity);
+    // Every session of this identity gets it, not only the caller — see
+    // FlagsmithProvider.reload().
     const bucket = this._buckets.get(identityKey(identity));
-    if (bucket) bucket.lastSerialized = stableStringify(map);
+    if (bucket) deliver("LaunchDarklyProvider", bucket.subscribers, map);
     return map;
   }
 
@@ -235,11 +237,9 @@ export class LaunchDarklyProvider implements FlagProvider {
         // @ts-ignore
         mod = await import("@launchdarkly/node-server-sdk");
       } catch (err) {
-        /* v8 ignore start -- dynamic-import rejections are always Error in both native and vitest runtimes; the String(err) branch is defensive */
-        const message = err instanceof Error ? err.message : String(err);
-        /* v8 ignore stop */
         raiseError(
-          `LaunchDarklyProvider: failed to load "@launchdarkly/node-server-sdk" — install it as a peer dependency. Original error: ${message}`,
+          "LaunchDarklyProvider: failed to load \"@launchdarkly/node-server-sdk\" — install it as a peer dependency.",
+          err,
         );
       }
 
@@ -406,7 +406,9 @@ export class LaunchDarklyProvider implements FlagProvider {
       // there is nothing here for a caller attr to "overwrite" — it is
       // pure passthrough by design.
       if (k === "kind" || k === "key") continue;
-      ctx[k] = v;
+      // A context is sent upstream as JSON, which has no bigint; the other
+      // two providers send the same string.
+      ctx[k] = typeof v === "bigint" ? String(v) : v;
     }
     return ctx;
   }
@@ -424,7 +426,18 @@ export class LaunchDarklyProvider implements FlagProvider {
     if (filter) {
       const payload = args[0];
       if (payload && typeof payload === "object" && typeof (payload as { key?: unknown }).key === "string") {
-        if (!filter((payload as { key: string }).key)) return;
+        // The host's function, called from inside the SDK's event
+        // dispatch: a throw here would surface as an unhandled rejection
+        // and end a Node process — a filter that looks the name up in a
+        // table does that on the first flag nobody added yet. Fall through
+        // to the fan-out, where the same throw is contained per identity.
+        let visible = true;
+        try {
+          visible = filter((payload as { key: string }).key);
+        } catch {
+          // Reported by `_startFanOut`.
+        }
+        if (!visible) return;
       }
     }
     for (const bucket of this._buckets.values()) {
@@ -447,36 +460,27 @@ export class LaunchDarklyProvider implements FlagProvider {
         let next: FlagMap;
         try {
           next = await this._evaluate(client, bucket.identity);
-        } catch {
-          // Treat transient evaluation failures as "no change" — the
-          // last good map stays in place. FlagsCore's error surface
-          // is reserved for user-initiated identify/reload failures
-          // so a background update hiccup does not flicker the UI
-          // error banner.
-          return;
+        } catch (err) {
+          // "No change" for this identity: the last good map stays in
+          // place, and a background hiccup does not flicker the UI error
+          // banner. Warned once until it evaluates again.
+          if (!bucket.failing) {
+            bucket.failing = true;
+            console.warn(
+              "[@csbc-dev/feature-flags] LaunchDarklyProvider: evaluating one identity failed on an update; it keeps its last flags. Check `contextBuilder` / `flagFilter`.",
+              err,
+            );
+          }
+          // Not `return`: an update that arrived meanwhile still gets its run.
+          continue;
         }
+        bucket.failing = false;
         // A concurrent dispose / final-unsubscribe that landed while
         // we were awaiting the evaluation may have torn this bucket
         // down. Silently drop the result rather than fanning out to
         // an empty Set.
         if (this._disposed || bucket.subscribers.size === 0) return;
-        const serialized = stableStringify(next);
-        if (serialized === bucket.lastSerialized) continue;
-        bucket.lastSerialized = serialized;
-        // Snapshot before iteration — a subscriber's onChange may
-        // synchronously unsubscribe.
-        for (const entry of Array.from(bucket.subscribers)) {
-          // Isolate each subscriber: a synchronous throw from one
-          // onChange must not abort the fan-out to the rest.
-          try {
-            entry.onChange(next);
-          } catch (err) {
-            console.warn(
-              "[@csbc-dev/feature-flags] LaunchDarklyProvider: a subscriber's onChange threw during fan-out and was isolated.",
-              err,
-            );
-          }
-        }
+        deliver("LaunchDarklyProvider", bucket.subscribers, next);
       } while (bucket.pending);
     })().finally(() => {
       bucket.inFlight = null;

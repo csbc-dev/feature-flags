@@ -1,3 +1,4 @@
+import { markOwnError } from "./raiseError.js";
 import type { FlagMap, FlagValue } from "./types.js";
 
 /**
@@ -120,7 +121,7 @@ export function deepCloneAndFreeze(map: FlagMap): FlagMap {
  * published on `error` and crosses the wire to the browser.
  */
 function _notAFlagMap(got: string): TypeError {
-  return new TypeError(`[@csbc-dev/feature-flags] a flag map must be an object of flags; the provider returned ${got}.`);
+  return markOwnError(new TypeError(`[@csbc-dev/feature-flags] a flag map must be an object of flags; the provider returned ${got}.`));
 }
 
 /** Typed arrays, by the name each one's `Symbol.toStringTag` reports. */

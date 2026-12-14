@@ -27,6 +27,22 @@ describe("_identityKey helpers", () => {
     });
   });
 
+  describe("values JSON has no form for", () => {
+    it("a bigint keys as the string the providers send for it", () => {
+      // `JSON.stringify` throws on one: the identify succeeded and the
+      // subscribe that needed the key did not, so updates never came.
+      expect(identityKey({ userId: "u", attrs: { n: 42n } })).toBe(identityKey({ userId: "u", attrs: { n: "42" } }));
+    });
+
+    it("an undefined trait is an absent one", () => {
+      const absent = identityKey({ userId: "u", attrs: {} });
+      expect(identityKey({ userId: "u", attrs: { plan: undefined } })).toBe(absent);
+      expect(identityKey({ userId: "u", attrs: { f: () => 1, s: Symbol("s") } })).toBe(absent);
+      expect(identityKey({ userId: "u" })).toBe(absent);
+      expect(__stableValue([undefined, 1])).toBe("[null,1]");
+    });
+  });
+
   describe("collision resistance", () => {
     // Regression guard: the previous `userId + "|" + stableStringify(attrs)`
     // shape collided when a user id contained the `|` separator. Auth0

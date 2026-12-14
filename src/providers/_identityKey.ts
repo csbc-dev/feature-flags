@@ -54,7 +54,17 @@ export function __stableValue(v: unknown): string {
 
 const CIRCULAR_SENTINEL = JSON.stringify("[Circular]");
 
+function _hasNoJsonForm(v: unknown): boolean {
+  return v === undefined || typeof v === "function" || typeof v === "symbol";
+}
+
 function _stableValueImpl(v: unknown, seen: WeakSet<object>): string {
+  // The string form every provider sends upstream for a bigint trait, and
+  // the one value `JSON.stringify` throws on.
+  if (typeof v === "bigint") return JSON.stringify(String(v));
+  // `undefined`, a function, a symbol: `null` in an array, as in JSON. As an
+  // object entry they are skipped below.
+  if (_hasNoJsonForm(v)) return "null";
   if (v === null || typeof v !== "object") return JSON.stringify(v);
   // `v` is narrowed to `object` here so WeakSet accepts it. A cycle
   // detected mid-walk is reported as the sentinel rather than
@@ -69,7 +79,10 @@ function _stableValueImpl(v: unknown, seen: WeakSet<object>): string {
     const keys = Object.keys(v as Record<string, unknown>).sort();
     const parts: string[] = [];
     for (const k of keys) {
-      parts.push(JSON.stringify(k) + ":" + _stableValueImpl((v as Record<string, unknown>)[k], seen));
+      const entry = (v as Record<string, unknown>)[k];
+      // `{ plan: undefined }` is "trait absent": the same identity as `{}`.
+      if (_hasNoJsonForm(entry)) continue;
+      parts.push(JSON.stringify(k) + ":" + _stableValueImpl(entry, seen));
     }
     return "{" + parts.join(",") + "}";
   } finally {

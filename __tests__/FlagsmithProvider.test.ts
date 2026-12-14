@@ -104,6 +104,16 @@ describe("FlagsmithProvider", () => {
       expect(() => new FlagsmithProvider({ environmentKey: "env_key", environmentRefreshIntervalSeconds: NaN })).toThrow(/environmentRefreshIntervalSeconds/);
     });
 
+    it("rejects intervals a timer cannot hold", () => {
+      // 2^31 and above became a 1 ms interval: hundreds of requests a second.
+      const make = (o: object) => () => new FlagsmithProvider({ environmentKey: "x", ...o });
+      expect(make({ pollingIntervalMs: 2 ** 31 - 1 })).not.toThrow();
+      expect(make({ pollingIntervalMs: 2 ** 31 })).toThrow(/pollingIntervalMs.*at most 2147483647/);
+      expect(make({ pollingIntervalMs: Number.MAX_SAFE_INTEGER })).toThrow(/pollingIntervalMs/);
+      expect(make({ environmentRefreshIntervalSeconds: 2_147_483 })).not.toThrow();
+      expect(make({ environmentRefreshIntervalSeconds: 2_147_484 })).toThrow(/environmentRefreshIntervalSeconds/);
+    });
+
     it("only logs the realtime warning once per process", () => {
       // Regression guard for [R1-03]: frameworks that rebuild the
       // provider on every request would flood the log stream with
@@ -171,6 +181,11 @@ describe("FlagsmithProvider", () => {
       const map = await p.identify(ID_ALICE);
       expect(map).toEqual({});
       expect(Object.isFrozen(map)).toBe(true);
+    });
+
+    it("respects flagFilter, name and all", async () => {
+      const p = new FlagsmithProvider({ environmentKey: "env_key", flagFilter: (n) => n !== "beta_nav" });
+      expect(await p.identify(ID_ALICE)).toEqual({ new_checkout: { enabled: true, value: null } });
     });
 
     it("skips entries without a feature name", async () => {
@@ -579,20 +594,13 @@ describe("FlagsmithProvider", () => {
       expect(received).toHaveLength(1);
     });
 
-    it("a late subscriber's initial never overwrites an existing bucket's baseline", async () => {
-      // Bucket baseline is authoritative once established. The two
-      // scenarios a late `initial` could represent are indistinguishable
-      // without a trusted ordering signal, and both forms of overwrite
-      // are harmful:
-      //   - stale `initial`  → rolls baseline backward, causing a
-      //     redundant onChange on the next poll for all subscribers
-      //     (the reported regression).
-      //   - fresh `initial`  → rolls baseline forward, silently denying
-      //     existing subscribers the transition from their `initial`
-      //     to the observed state.
-      // The bucket must ignore late `initial` values entirely.
+    it("a late subscriber's initial is its own baseline and nobody else's", async () => {
+      // Each subscriber is compared against the map IT holds. One baseline
+      // for the whole bucket could not be right for both: moved by a late
+      // `initial` it hid a change from the earlier subscribers (or replayed
+      // one), and left alone it hid changes from the late one.
 
-      // --- Scenario 1: stale initial must NOT roll the baseline back ---
+      // --- Scenario 1: a stale initial is brought up to date, alone ---
       {
         const p = new FlagsmithProvider({ environmentKey: "env_key", pollingIntervalMs: 1000 });
         const staleInitial = await p.identify(ID_ALICE);
@@ -608,19 +616,16 @@ describe("FlagsmithProvider", () => {
         expect(seen).toHaveLength(1);  // baseline advanced to "observed"
 
         // A late subscriber shows up with the STALE initial (e.g. its
-        // identify() raced against the earlier state, or came from a
-        // cache). If the late initial rolled baseline back to stale,
-        // the next poll (still "observed") would compare different
-        // and fire for everyone — a spurious redundant fire.
+        // identify() raced against the earlier state).
         const lateReceived: unknown[] = [];
         p.subscribe(ID_ALICE, (n) => lateReceived.push(n), staleInitial);
         await vi.advanceTimersByTimeAsync(1000);
         await Promise.resolve();
-        expect(seen).toHaveLength(1);         // no spurious re-fire
-        expect(lateReceived).toHaveLength(0); // bucket believes "no change"
+        expect(seen).toHaveLength(1); // no spurious re-fire
+        expect(lateReceived).toEqual([{ observed: { enabled: true, value: null } }]);
       }
 
-      // --- Scenario 2: fresh initial must NOT skip the observed transition ---
+      // --- Scenario 2: a fresh initial must not hide the change from others ---
       {
         const p = new FlagsmithProvider({ environmentKey: "env_key", pollingIntervalMs: 1000 });
         const firstInitial = await p.identify(ID_ALICE);
@@ -638,13 +643,27 @@ describe("FlagsmithProvider", () => {
 
         await vi.advanceTimersByTimeAsync(1000);
         await Promise.resolve();
-        // The early subscriber MUST be told about the change from its
-        // `firstInitial` to "fresher" — a baseline overwrite would
-        // silence this.
         expect(early).toHaveLength(1);
-        // The late subscriber eats one redundant callback — acceptable
-        // trade, since the content delivered matches what it already had.
+        expect(late).toHaveLength(0); // it already had it
+      }
+
+      // --- Scenario 3: connected while a flag was briefly flipped ---
+      {
+        setDefaultFlags();
+        const p = new FlagsmithProvider({ environmentKey: "env_key", pollingIntervalMs: 1000 });
+        const early: unknown[] = [];
+        p.subscribe(ID_ALICE, (n) => early.push(n), await p.identify(ID_ALICE));
+        mockControl.getIdentityFlags.mockImplementation(() => makeFlagList([{ name: "blip", enabled: true }]));
+        const blip = await p.identify(ID_ALICE);
+        setDefaultFlags(); // flipped back before the next poll
+        const late: unknown[] = [];
+        p.subscribe(ID_ALICE, (n) => late.push(n), blip);
+
+        await vi.advanceTimersByTimeAsync(1000);
+        // The bucket saw "no change", and the late one stayed on `blip`.
+        expect(early).toHaveLength(0);
         expect(late).toHaveLength(1);
+        expect(late[0]).not.toHaveProperty("blip");
       }
     });
 
@@ -687,29 +706,110 @@ describe("FlagsmithProvider", () => {
       expect(hits).toBe(3);  // no subscribers left
     });
 
-    it("reload() updates the active poller's baseline", async () => {
+    it("reload() reaches every subscriber of the identity, once", async () => {
+      // Regression: reload() moved the shared baseline and told nobody, so
+      // the next poll read "no change" and the user's OTHER tab kept the
+      // old flags until they changed again.
       const p = new FlagsmithProvider({ environmentKey: "env_key", pollingIntervalMs: 1000 });
-      await p.identify(ID_ALICE);
+      const initial = await p.identify(ID_ALICE);
       const received: unknown[] = [];
-      p.subscribe(ID_ALICE, (n) => received.push(n));
+      p.subscribe(ID_ALICE, (n) => received.push(n), initial);
       // External reload drops in mid-subscription with new content.
       mockControl.getIdentityFlags.mockImplementation(() =>
         makeFlagList([{ name: "fresh", enabled: true }]),
       );
-      await p.reload(ID_ALICE);  // lastSerialized → "fresh" content
-      // Next poll returns the SAME "fresh" content — must NOT fire,
-      // because reload already updated the baseline.
+      const reloaded = await p.reload(ID_ALICE);
+      expect(received).toEqual([reloaded]);
+      // Next poll returns the SAME content — must NOT fire again.
       await vi.advanceTimersByTimeAsync(1000);
       await Promise.resolve();
-      expect(received).toHaveLength(0);
+      expect(received).toHaveLength(1);
+    });
+
+    it("a poll that was already running when reload() landed is dropped", async () => {
+      const p = new FlagsmithProvider({ environmentKey: "env_key", pollingIntervalMs: 1000 });
+      const initial = await p.identify(ID_ALICE);
+      const received: unknown[] = [];
+      p.subscribe(ID_ALICE, (n) => received.push(n), initial);
+
+      let answerOldPoll!: (v: unknown) => void;
+      const old = makeFlagList([{ name: "old", enabled: true }]);
+      const fresh = makeFlagList([{ name: "fresh", enabled: true }]);
+      mockControl.getIdentityFlags.mockImplementationOnce(() => new Promise((r) => { answerOldPoll = r; }));
+      await vi.advanceTimersByTimeAsync(1000);
+      mockControl.getIdentityFlags.mockImplementation(() => fresh);
+      await p.reload(ID_ALICE);
+      answerOldPoll(old);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(received).toEqual([{ fresh: { enabled: true, value: null } }]);
+    });
+
+    it("a poll that fails after reload() landed does not count as a failure", async () => {
+      const p = new FlagsmithProvider({ environmentKey: "env_key", pollingIntervalMs: 1000 });
+      const health: unknown[] = [];
+      p.subscribe(ID_ALICE, () => {}, await p.identify(ID_ALICE), (f) => health.push(f));
+      const boom = new Error("boom");
+      mockControl.getIdentityFlags.mockRejectedValueOnce(boom).mockRejectedValueOnce(boom);
+      await vi.advanceTimersByTimeAsync(2000);
+
+      let failPoll!: (e: unknown) => void;
+      mockControl.getIdentityFlags.mockImplementationOnce(() => new Promise((_, rej) => { failPoll = rej; }));
+      await vi.advanceTimersByTimeAsync(1000);
+      await p.reload(ID_ALICE);
+      failPoll(boom);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(health).toEqual([]);
+    });
+
+    it("does not start a poll while the previous one has no answer", async () => {
+      const p = new FlagsmithProvider({ environmentKey: "env_key", pollingIntervalMs: 100 });
+      p.subscribe(ID_ALICE, () => {}, await p.identify(ID_ALICE));
+      const before = mockControl.getIdentityFlags.mock.calls.length;
+      let answer!: (v: unknown) => void;
+      mockControl.getIdentityFlags.mockImplementationOnce(() => new Promise((r) => { answer = r; }));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(mockControl.getIdentityFlags.mock.calls.length - before).toBe(1);
+      answer(makeFlagList([]));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(mockControl.getIdentityFlags.mock.calls.length - before).toBe(2);
+    });
+
+    it("reports polls that keep failing once, and once more when they work again", async () => {
+      const p = new FlagsmithProvider({ environmentKey: "env_key", pollingIntervalMs: 100 });
+      const health: unknown[] = [];
+      p.subscribe(ID_ALICE, () => {}, await p.identify(ID_ALICE), (f) => health.push(f));
+      const revoked = new Error("401");
+      mockControl.getIdentityFlags.mockRejectedValue(revoked);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(health).toEqual([]); // a hiccup so far
+      await vi.advanceTimersByTimeAsync(500);
+      expect(health).toEqual([revoked]);
+      setDefaultFlags();
+      await vi.advanceTimersByTimeAsync(300);
+      // Recovered although no flag changed: onChange alone could not tell.
+      expect(health).toEqual([revoked, null]);
+    });
+
+    it("a throwing onHealth is isolated, and a subscriber without one is skipped", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const p = new FlagsmithProvider({ environmentKey: "env_key", pollingIntervalMs: 100 });
+      const initial = await p.identify(ID_ALICE);
+      const health: unknown[] = [];
+      p.subscribe(ID_ALICE, () => {}, initial, () => { throw new Error("handler"); });
+      p.subscribe(ID_ALICE, () => {}, initial);
+      p.subscribe(ID_ALICE, () => {}, initial, (f) => health.push(f));
+      mockControl.getIdentityFlags.mockRejectedValue(new Error("down"));
+      await vi.advanceTimersByTimeAsync(300);
+      expect(health).toHaveLength(1);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/onHealth threw/), expect.any(Error));
     });
 
     it("baseline state is released when the last subscriber leaves", async () => {
       // Regression guard: prior to the fix, `_lastFetched` retained an
       // entry per identity for the life of the provider. Verify it by
       // observing that a fresh subscribe (no `initial`) after all
-      // prior subscribers have left falls back to the "__INIT__"
-      // sentinel — i.e. the first poll fires. If stale baseline
+      // prior subscribers have left starts without a baseline — i.e. the
+      // first poll fires. If a stale baseline
       // lingered, the first poll would match it and stay silent.
       const p = new FlagsmithProvider({ environmentKey: "env_key", pollingIntervalMs: 500 });
       const initial = await p.identify(ID_ALICE);
@@ -750,6 +850,62 @@ describe("FlagsmithProvider", () => {
       const p = new FlagsmithProvider({ environmentKey: "env_key" });
       await p.dispose();
       expect(() => p.subscribe(ID_ALICE, () => {})).toThrow(/disposed/);
+    });
+  });
+
+  describe("a local-evaluation client that failed to start", () => {
+    it("is closed and rebuilt on the next call", async () => {
+      // flagsmith-nodejs 5 keeps the promise of its first environment
+      // fetch: a client whose first fetch failed rejects forever, for every
+      // user, while its own refresh succeeds.
+      const p = new FlagsmithProvider({ environmentKey: "ser.key", enableLocalEvaluation: true });
+      mockControl.getIdentityFlags.mockRejectedValueOnce(new Error("500"));
+      await expect(p.identify(ID_ALICE)).rejects.toThrow("500");
+      expect(mockControl.close).toHaveBeenCalledTimes(1);
+
+      await expect(p.identify(ID_ALICE)).resolves.toHaveProperty("new_checkout");
+      expect(mockControl.constructor).toHaveBeenCalledTimes(2);
+    });
+
+    it("is rebuilt once for the identities that failed on it together", async () => {
+      const p = new FlagsmithProvider({ environmentKey: "ser.key", enableLocalEvaluation: true });
+      mockControl.getIdentityFlags.mockRejectedValueOnce(new Error("500")).mockRejectedValueOnce(new Error("500"));
+      const both = await Promise.allSettled([p.identify(ID_ALICE), p.identify({ userId: "bob" })]);
+      expect(both.map((r) => r.status)).toEqual(["rejected", "rejected"]);
+      expect(mockControl.close).toHaveBeenCalledTimes(1);
+      await p.identify(ID_ALICE);
+      expect(mockControl.constructor).toHaveBeenCalledTimes(2);
+    });
+
+    it("an answer from a client already replaced does not vouch for the new one", async () => {
+      const p = new FlagsmithProvider({ environmentKey: "ser.key", enableLocalEvaluation: true });
+      let answerLate!: (v: unknown) => void;
+      mockControl.getIdentityFlags
+        .mockImplementationOnce(() => new Promise((r) => { answerLate = r; }))
+        .mockRejectedValueOnce(new Error("500"));
+      const late = p.identify({ userId: "bob" });
+      await expect(p.identify(ID_ALICE)).rejects.toThrow("500"); // drops client 1
+      let failNew!: (e: unknown) => void;
+      mockControl.getIdentityFlags.mockImplementationOnce(() => new Promise((_, rej) => { failNew = rej; }));
+      const onNew = p.identify(ID_ALICE); // on client 2
+      await vi.advanceTimersByTimeAsync(0);
+      answerLate(makeFlagList([]));
+      await late;
+      failNew(new Error("500 again"));
+      await expect(onNew).rejects.toThrow("500 again");
+      expect(mockControl.close).toHaveBeenCalledTimes(2); // client 2 was dropped too
+    });
+
+    it("is kept once it has worked, and always in remote evaluation", async () => {
+      const local = new FlagsmithProvider({ environmentKey: "ser.key", enableLocalEvaluation: true });
+      await local.identify(ID_ALICE);
+      mockControl.getIdentityFlags.mockRejectedValueOnce(new Error("blip"));
+      await expect(local.reload(ID_ALICE)).rejects.toThrow("blip");
+
+      const remote = new FlagsmithProvider({ environmentKey: "env_key" });
+      mockControl.getIdentityFlags.mockRejectedValueOnce(new Error("blip"));
+      await expect(remote.identify(ID_ALICE)).rejects.toThrow("blip");
+      expect(mockControl.close).not.toHaveBeenCalled();
     });
   });
 

@@ -2,15 +2,26 @@ import type {
   FlagIdentity,
   FlagMap,
   FlagProvider,
+  FlagSubscriptionHealth,
   FlagUnsubscribe,
   FlagValue,
   UnleashContext,
   UnleashProviderOptions,
 } from "../types.js";
-import { raiseError } from "../raiseError.js";
+import { markOwnError, raiseError } from "../raiseError.js";
 import { deepCloneAndFreeze } from "../freeze.js";
-import { identityKey, stableStringify } from "./_identityKey.js";
-import { assertFiniteNonNegative } from "./_validate.js";
+import { createSubscriber, deliver, type SubscriberEntry } from "./_fanOut.js";
+import { identityKey } from "./_identityKey.js";
+import { assertFiniteNonNegative, assertFinitePositive, MAX_TIMER_MS } from "./_validate.js";
+
+/** Same default as LaunchDarklyProvider. */
+const DEFAULT_INIT_TIMEOUT_MS = 5_000;
+
+/**
+ * After repeated failures `unleash-client` waits up to eleven intervals
+ * (one, plus one per failure up to ten), and that sum has to fit a timer.
+ */
+const MAX_REFRESH_INTERVAL_MS = Math.floor(MAX_TIMER_MS / 11);
 
 /**
  * Minimal structural shape we rely on from `unleash-client`. Declared
@@ -32,14 +43,11 @@ interface UnleashVariantLike {
   payload?: { type?: string; value?: string };
 }
 
-interface SubscriberEntry {
-  onChange: (next: FlagMap) => void;
-}
-
 interface UnleashBucket {
   identity: FlagIdentity;
-  lastSerialized: string;
   subscribers: Set<SubscriberEntry>;
+  /** The last update could not be evaluated for this identity (and was logged). */
+  failing: boolean;
 }
 
 /**
@@ -84,11 +92,21 @@ export class UnleashProvider implements FlagProvider {
     // forwarded into `unleash-client`. The SDK feeds these into setInterval
     // for upstream polling and metrics; a non-finite or negative value
     // becomes a busy loop that pins a CPU core for the process lifetime.
+    // `refreshInterval: 0` is rejected too: the SDK then never fetches and
+    // never emits `ready`, so identify() would have nothing to wait for.
     if (options.refreshInterval !== undefined) {
-      assertFiniteNonNegative("UnleashProvider", "refreshInterval", options.refreshInterval);
+      assertFinitePositive("UnleashProvider", "refreshInterval", options.refreshInterval, MAX_REFRESH_INTERVAL_MS);
     }
     if (options.metricsInterval !== undefined) {
-      assertFiniteNonNegative("UnleashProvider", "metricsInterval", options.metricsInterval);
+      assertFiniteNonNegative("UnleashProvider", "metricsInterval", options.metricsInterval, MAX_TIMER_MS);
+    }
+    if (options.initializationTimeoutMs !== undefined) {
+      assertFinitePositive(
+        "UnleashProvider",
+        "initializationTimeoutMs",
+        options.initializationTimeoutMs,
+        MAX_TIMER_MS,
+      );
     }
     this._options = options;
   }
@@ -102,6 +120,10 @@ export class UnleashProvider implements FlagProvider {
     identity: FlagIdentity,
     onChange: (next: FlagMap) => void,
     initial?: FlagMap,
+    // Accepted to match {@link FlagProvider}, and never called: the SDK
+    // reports a failed refresh only on its own `error` / `warn` events,
+    // with no event for "works again" to pair them with.
+    onHealth?: FlagSubscriptionHealth,
   ): FlagUnsubscribe {
     if (this._disposed) {
       raiseError("UnleashProvider: cannot subscribe on a disposed provider.");
@@ -111,20 +133,12 @@ export class UnleashProvider implements FlagProvider {
     if (!bucket) {
       bucket = {
         identity,
-        // Seed the change-detection baseline with the caller-supplied
-        // initial snapshot. When omitted, the sentinel falls through
-        // and the first `changed`-driven re-evaluation acts as the
-        // initial push — same ordering semantics as FlagsmithProvider.
-        lastSerialized: initial !== undefined ? stableStringify(initial) : "__INIT__",
         subscribers: new Set(),
+        failing: false,
       };
       this._buckets.set(key, bucket);
     }
-    // NB: once a bucket exists, its `lastSerialized` is authoritative.
-    // A later subscriber's `initial` is ignored for the same reason as
-    // FlagsmithProvider — see the comment there.
-
-    const entry: SubscriberEntry = { onChange };
+    const entry = createSubscriber(onChange, initial, onHealth);
     bucket.subscribers.add(entry);
 
     return () => {
@@ -145,8 +159,10 @@ export class UnleashProvider implements FlagProvider {
     // `refreshInterval` rather than spam `reload()`.
     const client = await this._getClient();
     const map = await this._evaluate(client, identity);
+    // Every session of this identity gets it, not only the caller — see
+    // FlagsmithProvider.reload().
     const bucket = this._buckets.get(identityKey(identity));
-    if (bucket) bucket.lastSerialized = stableStringify(map);
+    if (bucket) deliver("UnleashProvider", bucket.subscribers, map);
     return map;
   }
 
@@ -199,11 +215,9 @@ export class UnleashProvider implements FlagProvider {
         // @ts-ignore
         mod = await import("unleash-client");
       } catch (err) {
-        /* v8 ignore start -- dynamic-import rejections are always Error in both native and vitest runtimes; the String(err) branch is defensive */
-        const message = err instanceof Error ? err.message : String(err);
-        /* v8 ignore stop */
         raiseError(
-          `UnleashProvider: failed to load "unleash-client" — install it as a peer dependency. Original error: ${message}`,
+          "UnleashProvider: failed to load \"unleash-client\" — install it as a peer dependency.",
+          err,
         );
       }
 
@@ -274,10 +288,15 @@ export class UnleashProvider implements FlagProvider {
       // registered listeners, so explicit `off()` is defense-in-depth.
       let onReady: (() => void) | null = null;
       let onError: ((err: unknown) => void) | null = null;
+      const timeoutMs = this._options.initializationTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         // Await `ready` before the first evaluation — otherwise
         // getFeatureToggleDefinitions() may return an empty list and
         // identify() would silently publish `{}` to every subscriber.
+        // Bounded, because the SDK emits neither `ready` nor `error` for a
+        // server that answers 404 / 429 / 5xx or not at all: it backs off
+        // and keeps trying, and the wait would show as `loading` forever.
         await new Promise<void>((resolve, reject) => {
           let settled = false;
           onReady = (): void => {
@@ -296,7 +315,13 @@ export class UnleashProvider implements FlagProvider {
           };
           client.on("ready", onReady);
           client.on("error", onError);
-        });
+          timer = setTimeout(() => {
+            settled = true;
+            reject(markOwnError(new Error(
+              `[@csbc-dev/feature-flags] UnleashProvider: the SDK did not become ready within ${timeoutMs} ms.`,
+            )));
+          }, timeoutMs);
+        }).finally(() => clearTimeout(timer));
 
         // Ready/error listeners have served their purpose; detach
         // them so the client's dispatch map stays lean across its
@@ -420,24 +445,26 @@ export class UnleashProvider implements FlagProvider {
       /* v8 ignore start -- the unsubscribe closure deletes empty buckets eagerly; an empty bucket reaching this line would require a concurrent unsub race that the synchronous `changed` dispatch does not admit */
       if (bucket.subscribers.size === 0) continue;
       /* v8 ignore stop */
-      const next = this._evaluate(client, bucket.identity);
-      const serialized = stableStringify(next);
-      if (serialized === bucket.lastSerialized) continue;
-      bucket.lastSerialized = serialized;
-      // Snapshot before iteration — a subscriber's onChange may
-      // synchronously unsubscribe.
-      for (const entry of Array.from(bucket.subscribers)) {
-        // Isolate each subscriber: a synchronous throw from one
-        // onChange must not abort the fan-out to the rest.
-        try {
-          entry.onChange(next);
-        } catch (err) {
+      // Isolate each identity: `contextBuilder` and `toggleFilter` are
+      // the host's functions, and a throw for one user must not cost every
+      // user after them in the loop the update. (Uncaught, it also ended up
+      // inside the SDK, logged as an upstream fetch failure.) That identity
+      // keeps its last good map; warned once until it evaluates again.
+      let next: FlagMap;
+      try {
+        next = this._evaluate(client, bucket.identity);
+      } catch (err) {
+        if (!bucket.failing) {
+          bucket.failing = true;
           console.warn(
-            "[@csbc-dev/feature-flags] UnleashProvider: a subscriber's onChange threw during fan-out and was isolated.",
+            "[@csbc-dev/feature-flags] UnleashProvider: evaluating one identity failed on an update; it keeps its last flags. Check `contextBuilder` / `toggleFilter`.",
             err,
           );
         }
+        continue;
       }
+      bucket.failing = false;
+      deliver("UnleashProvider", bucket.subscribers, next);
     }
   }
 }

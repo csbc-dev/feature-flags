@@ -3,16 +3,25 @@ import type {
   FlagMap,
   FlagProvider,
   FlagsmithProviderOptions,
+  FlagSubscriptionHealth,
   FlagUnsubscribe,
   FlagValue,
 } from "../types.js";
 import { raiseError } from "../raiseError.js";
 import { deepCloneAndFreeze } from "../freeze.js";
-import { identityKey as _identityKey, stableStringify as _stableStringify } from "./_identityKey.js";
-import { assertFiniteNonNegative } from "./_validate.js";
+import { createSubscriber, deliver, reportHealth, type SubscriberEntry } from "./_fanOut.js";
+import { identityKey as _identityKey } from "./_identityKey.js";
+import { assertFiniteNonNegative, MAX_TIMER_MS, MAX_TIMER_SECONDS } from "./_validate.js";
 
 const DEFAULT_POLLING_INTERVAL_MS = 30_000;
 const DEFAULT_ENVIRONMENT_REFRESH_SECONDS = 60;
+
+/**
+ * Consecutive failed polls before the subscribers are told. One or two are
+ * a hiccup not worth an error banner; a revoked key or an outage is, because
+ * the flags on screen are no longer being updated.
+ */
+const UNHEALTHY_AFTER_FAILURES = 3;
 
 /**
  * Module-scope flag gating the "realtime accepted but not implemented"
@@ -75,41 +84,36 @@ interface FlagsmithFlagLike {
  * `email`, `name`), so no further translation is applied here.
  */
 /**
- * One entry per `subscribe()` call. The Set that holds these lives on
- * the {@link PollerBucket}; wrapping each subscription in a fresh
- * object keeps duplicate `onChange` references as independent logical
- * subscriptions — `subscribe(id, fn); subscribe(id, fn)` yields two
- * distinct unsubscribes that disable one subscription each. Storing
- * raw function references in a Set would dedupe by identity and
- * collapse the two calls into one, breaking the N-subscribe →
- * N-independent-unsub contract on {@link FlagProvider}.
- */
-interface SubscriberEntry {
-  onChange: (next: FlagMap) => void;
-}
-
-/**
  * Shared polling state for every subscriber bound to the same identity key.
- * One bucket = one `setInterval`; `subscribers` fans out each unique flag
- * change to all registered entries.
+ * One bucket = one `setInterval`; each poll result goes to every subscriber
+ * that does not already hold it (see `SubscriberEntry.last`).
  */
 interface PollerBucket {
   identity: FlagIdentity;
   timer: ReturnType<typeof setInterval> | null;
-  /**
-   * JSON-serialized last known snapshot. Seeded from the `initial`
-   * passed to `subscribe()` (the caller's own identify/reload result)
-   * and thereafter updated on each poll that produces a new value or
-   * on a `reload()` that lands while the bucket is live.
-   */
-  lastSerialized: string;
   subscribers: Set<SubscriberEntry>;
+  /**
+   * A poll is waiting for its answer. The next tick is skipped meanwhile:
+   * against an API slower than the interval, requests would pile up and
+   * their answers could land out of order.
+   */
+  polling: boolean;
+  /**
+   * Bumped by every `reload()` that lands. A poll that was already running
+   * then holds an answer from before the reload and is dropped — the next
+   * tick fetches again.
+   */
+  reloads: number;
+  /** Polls failed in a row. See {@link UNHEALTHY_AFTER_FAILURES}. */
+  failures: number;
 }
 
 export class FlagsmithProvider implements FlagProvider {
   private _options: FlagsmithProviderOptions;
   private _clientPromise: Promise<FlagsmithClientLike> | null = null;
   private _client: FlagsmithClientLike | null = null;
+  /** `_client` has answered at least once. See {@link _discardUnstarted}. */
+  private _clientWorked = false;
   /**
    * identityKey → PollerBucket. A single timer per identity fans out to
    * N subscribers, keeping API calls O(#identities) rather than
@@ -134,13 +138,14 @@ export class FlagsmithProvider implements FlagProvider {
     // process. Validate at the user-input boundary rather than relying
     // on downstream defenses.
     if (options.pollingIntervalMs !== undefined) {
-      assertFiniteNonNegative("FlagsmithProvider", "pollingIntervalMs", options.pollingIntervalMs);
+      assertFiniteNonNegative("FlagsmithProvider", "pollingIntervalMs", options.pollingIntervalMs, MAX_TIMER_MS);
     }
     if (options.environmentRefreshIntervalSeconds !== undefined) {
       assertFiniteNonNegative(
         "FlagsmithProvider",
         "environmentRefreshIntervalSeconds",
         options.environmentRefreshIntervalSeconds,
+        MAX_TIMER_SECONDS,
       );
     }
     this._options = options;
@@ -161,6 +166,7 @@ export class FlagsmithProvider implements FlagProvider {
     identity: FlagIdentity,
     onChange: (next: FlagMap) => void,
     initial?: FlagMap,
+    onHealth?: FlagSubscriptionHealth,
   ): FlagUnsubscribe {
     if (this._disposed) {
       raiseError("FlagsmithProvider: cannot subscribe on a disposed provider.");
@@ -174,13 +180,10 @@ export class FlagsmithProvider implements FlagProvider {
       bucket = {
         identity,
         timer: null,
-        // Seed the change-detection baseline with the caller-supplied
-        // initial snapshot. When omitted (direct API users who skip
-        // identify()), the sentinel falls through and the first poll
-        // functions as the initial push — acceptable for that rarer
-        // path. FlagsCore always passes the identify() result here.
-        lastSerialized: initial !== undefined ? _stableStringify(initial) : "__INIT__",
         subscribers: new Set(),
+        polling: false,
+        reloads: 0,
+        failures: 0,
       };
       if (intervalMs > 0) {
         const capturedBucket = bucket;
@@ -196,21 +199,10 @@ export class FlagsmithProvider implements FlagProvider {
       }
       this._pollers.set(key, bucket);
     }
-    // NB: once a bucket exists, its `lastSerialized` is authoritative.
-    // A later subscriber's `initial` is intentionally ignored, even if
-    // it appears fresher: without a trusted ordering signal we cannot
-    // tell stale from fresh, and rolling the baseline backward would
-    // replay already-delivered changes to existing subscribers, while
-    // rolling it forward would silently deny existing subscribers the
-    // transition from their own `initial` to the bucket's observed
-    // state. The bucket only updates its baseline via observed poll
-    // results or an explicit `reload()`. A late subscriber with fresh
-    // data accepts at most one redundant `onChange` fire on the next
-    // poll tick — the right trade for correctness on existing peers.
-
-    // Wrap in a fresh entry so duplicate `onChange` references remain
-    // independent logical subscriptions (see SubscriberEntry).
-    const entry: SubscriberEntry = { onChange };
+    // The baseline is the subscriber's own `initial` (FlagsCore always
+    // passes its identify() result). A direct API user who omits it gets
+    // the first poll as the initial push.
+    const entry = createSubscriber(onChange, initial, onHealth);
     bucket.subscribers.add(entry);
 
     return () => {
@@ -227,13 +219,16 @@ export class FlagsmithProvider implements FlagProvider {
   async reload(identity: FlagIdentity): Promise<FlagMap> {
     const client = await this._getClient();
     const map = await this._fetch(client, identity);
-    // Keep any active poller's baseline in sync so the next poll does
-    // not re-fire the same content as a "change" just because reload
-    // happened to run between poll ticks. When no bucket exists, there
-    // is nothing to keep in sync — the caller owns the returned map
-    // and can pass it to a subsequent subscribe() as `initial`.
+    // This is the newest answer for the identity, so every session of it
+    // gets it now — not only the one that called. When no bucket exists the
+    // caller owns the returned map and can pass it to a subsequent
+    // subscribe() as `initial`.
     const bucket = this._pollers.get(_identityKey(identity));
-    if (bucket) bucket.lastSerialized = _stableStringify(map);
+    if (bucket) {
+      bucket.reloads++;
+      this._serviceAnswered(bucket);
+      deliver("FlagsmithProvider", bucket.subscribers, map);
+    }
     return map;
   }
 
@@ -245,15 +240,10 @@ export class FlagsmithProvider implements FlagProvider {
       bucket.subscribers.clear();
     }
     this._pollers.clear();
-    if (this._client?.close) {
-      try {
-        await this._client.close();
-      } catch {
-        // Non-fatal.
-      }
-    }
+    const client = this._client;
     this._client = null;
     this._clientPromise = null;
+    if (client) await _closeQuietly(client);
   }
 
   // --- Private --------------------------------------------------------------
@@ -277,11 +267,9 @@ export class FlagsmithProvider implements FlagProvider {
         // @ts-ignore
         mod = await import("flagsmith-nodejs");
       } catch (err) {
-        /* v8 ignore start -- dynamic-import rejections are always Error in both native and vitest runtimes; the String(err) branch is defensive */
-        const message = err instanceof Error ? err.message : String(err);
-        /* v8 ignore stop */
         raiseError(
-          `FlagsmithProvider: failed to load "flagsmith-nodejs" — install it as a peer dependency. Original error: ${message}`,
+          "FlagsmithProvider: failed to load \"flagsmith-nodejs\" — install it as a peer dependency.",
+          err,
         );
       }
       const Ctor = mod.Flagsmith ?? mod.default;
@@ -302,15 +290,10 @@ export class FlagsmithProvider implements FlagProvider {
       // poller in its constructor) and then committing would strand
       // that SDK on a disposed Provider. Close it and bail now.
       if (this._disposed) {
-        if (client.close) {
-          try {
-            await client.close();
-          } catch {
-            // Non-fatal.
-          }
-        }
+        await _closeQuietly(client);
         raiseError("FlagsmithProvider: disposed during initialization.");
       }
+      this._clientWorked = false;
       this._client = client;
       return client;
     })();
@@ -341,8 +324,36 @@ export class FlagsmithProvider implements FlagProvider {
     // a footgun, and the consumer should opt in explicitly if they
     // want that shape.
     const traits = _sanitizeTraits(identity.attrs);
-    const result = await client.getIdentityFlags(identity.userId, traits);
-    return _flattenFlagsmithResult(result);
+    let result: FlagsmithIdentityFlagsLike;
+    try {
+      result = await client.getIdentityFlags(identity.userId, traits);
+    } catch (err) {
+      this._discardUnstarted(client);
+      throw err;
+    }
+    if (this._client === client) this._clientWorked = true;
+    return _flattenFlagsmithResult(result, this._options.flagFilter);
+  }
+
+  /**
+   * Drop a local-evaluation client that failed before it ever answered, so
+   * the next call builds a new one — what UnleashProvider and
+   * LaunchDarklyProvider do when their SDK fails to initialize.
+   *
+   * `flagsmith-nodejs` 5 keeps the promise of its FIRST environment fetch
+   * and awaits it on every evaluation. When that fetch fails, every later
+   * evaluation rejects with the same error, although the SDK's own refresh
+   * succeeds: one failed request at startup would cost every user their
+   * flags until the process restarts.
+   *
+   * Remote evaluation keeps no such state, and a client that has worked
+   * once refreshes by itself.
+   */
+  private _discardUnstarted(client: FlagsmithClientLike): void {
+    if (!this._options.enableLocalEvaluation || this._clientWorked || this._client !== client) return;
+    this._client = null;
+    this._clientPromise = null;
+    void _closeQuietly(client);
   }
 
   private async _pollBucket(bucket: PollerBucket): Promise<void> {
@@ -354,50 +365,49 @@ export class FlagsmithProvider implements FlagProvider {
     // an already-scheduled callback). Bail before issuing a fetch the
     // bucket no longer cares about.
     if (bucket.subscribers.size === 0 || this._pollers.get(_identityKey(bucket.identity)) !== bucket) return;
-    let client: FlagsmithClientLike;
-    try {
-      client = await this._getClient();
-    } catch {
-      // Client unavailable (module load failed). The next poll will
-      // retry; surfacing to the Core via onChange isn't meaningful
-      // here — the identify() path already reported the error.
-      return;
-    }
+    if (bucket.polling) return;
+    bucket.polling = true;
+    const reloads = bucket.reloads;
     let next: FlagMap;
     try {
+      const client = await this._getClient();
       next = await this._fetch(client, bucket.identity);
-    } catch {
-      // Treat transient fetch failures as "no change" — the last
-      // good map stays in place. FlagsCore's own error surface is
-      // reserved for user-initiated identify/reload failures so a
-      // background poll hiccup doesn't flicker the UI error banner.
-      return;
-    }
-
-    // A concurrent dispose / final-unsubscribe that landed while we
-    // were awaiting the fetch may have torn this bucket down. Silently
-    // drop the result rather than fanning out to an empty Set.
-    if (bucket.subscribers.size === 0) return;
-
-    const serialized = _stableStringify(next);
-    if (serialized === bucket.lastSerialized) return;
-    bucket.lastSerialized = serialized;
-    // Snapshot the subscriber set before iteration: a subscriber's
-    // onChange handler could unsubscribe (and thus mutate the Set)
-    // synchronously, and we want every subscriber at poll time to see
-    // this tick.
-    for (const entry of Array.from(bucket.subscribers)) {
-      // Isolate each subscriber: a synchronous throw from one
-      // onChange must not abort the fan-out to the rest.
-      try {
-        entry.onChange(next);
-      } catch (err) {
-        console.warn(
-          "[@csbc-dev/feature-flags] FlagsmithProvider: a subscriber's onChange threw during fan-out and was isolated.",
-          err,
-        );
+    } catch (err) {
+      // A reload() that landed meanwhile already proved the service works.
+      if (bucket.reloads !== reloads) return;
+      // The last good map stays in place and the next tick tries again.
+      // One failure is "no change", so a hiccup does not flicker the UI
+      // error banner; the subscribers hear about it once it persists.
+      if (++bucket.failures === UNHEALTHY_AFTER_FAILURES) {
+        reportHealth("FlagsmithProvider", bucket.subscribers, err);
       }
+      return;
+    } finally {
+      bucket.polling = false;
     }
+
+    // A reload() that landed meanwhile delivered a later answer.
+    if (bucket.reloads !== reloads) return;
+    this._serviceAnswered(bucket);
+    // A concurrent dispose / final-unsubscribe that landed while we were
+    // awaiting the fetch left the set empty: nothing is delivered.
+    deliver("FlagsmithProvider", bucket.subscribers, next);
+  }
+
+  /** End a reported outage of `bucket`'s background updates, if any. */
+  private _serviceAnswered(bucket: PollerBucket): void {
+    const wasReported = bucket.failures >= UNHEALTHY_AFTER_FAILURES;
+    bucket.failures = 0;
+    if (wasReported) reportHealth("FlagsmithProvider", bucket.subscribers, null);
+  }
+}
+
+/** `client.close()`, where the SDK version has one. Never throws or rejects. */
+async function _closeQuietly(client: FlagsmithClientLike): Promise<void> {
+  try {
+    await client.close?.();
+  } catch {
+    // Non-fatal.
   }
 }
 
@@ -451,7 +461,10 @@ function _sanitizeTraits(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function _flattenFlagsmithResult(result: FlagsmithIdentityFlagsLike): FlagMap {
+function _flattenFlagsmithResult(
+  result: FlagsmithIdentityFlagsLike,
+  filter: ((name: string) => boolean) | undefined,
+): FlagMap {
   // Probe both the v5 (`getAllFlags`) and the older (`allFlags`) shape.
   // If NEITHER is present, the SDK returned something this Provider
   // does not understand — throw rather than fall back to an empty
@@ -474,6 +487,7 @@ function _flattenFlagsmithResult(result: FlagsmithIdentityFlagsLike): FlagMap {
   for (const f of list) {
     const name = f.featureName ?? f.feature?.name;
     if (!name) continue;
+    if (filter && !filter(name)) continue;
     // Shape chosen to match Flagsmith's mental model:
     //   enabled: boolean toggle state
     //   value:   remote config value (may be null for pure toggles)

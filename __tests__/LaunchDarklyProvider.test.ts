@@ -137,6 +137,14 @@ describe("LaunchDarklyProvider", () => {
       expect(() => new LaunchDarklyProvider({ sdkKey: "sdk-1", contextKind: "multi" })).toThrow(/multi/);
     });
 
+    it("rejects delays a timer cannot hold", () => {
+      const make = (o: object) => () => new LaunchDarklyProvider({ sdkKey: "k", ...o });
+      expect(make({ pollInterval: 2_147_483 })).not.toThrow();
+      expect(make({ pollInterval: 2_147_484 })).toThrow(/pollInterval.*at most/);
+      expect(make({ initializationTimeoutMs: 2_147_483_000 })).not.toThrow();
+      expect(make({ initializationTimeoutMs: 2_147_483_001 })).toThrow(/initializationTimeoutMs.*at most/);
+    });
+
     it("rejects non-finite or negative pollInterval at construction", () => {
       expect(() => new LaunchDarklyProvider({ sdkKey: "sdk-1", pollInterval: -1 })).toThrow(/pollInterval/);
       expect(() => new LaunchDarklyProvider({ sdkKey: "sdk-1", pollInterval: NaN })).toThrow(/pollInterval/);
@@ -429,6 +437,14 @@ describe("LaunchDarklyProvider", () => {
       expect(ctx._meta).toEqual({ privateAttributes: ["email"] });
     });
 
+    it("stringifies a bigint attribute", async () => {
+      const p = new LaunchDarklyProvider({ sdkKey: "sdk-1" });
+      await p.identify({ userId: "alice", attrs: { tenant: 9007199254740993n } });
+      expect(mockControl.instance!.allFlagsState.mock.calls[0][0]).toEqual({
+        kind: "user", key: "alice", tenant: "9007199254740993",
+      });
+    });
+
     it("attrs named `kind` or `key` do not overwrite structural fields", async () => {
       const p = new LaunchDarklyProvider({ sdkKey: "sdk-1" });
       await p.identify({
@@ -656,6 +672,52 @@ describe("LaunchDarklyProvider", () => {
       await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 1000, interval: 5 });
     });
 
+    it("a flagFilter that throws on an update is contained and logged once", async () => {
+      // It threw out of the SDK's event dispatch as an unhandled rejection,
+      // which ends a Node process: `(n) => TABLE[n].visible` does that for
+      // the first flag added in the dashboard but not in the table.
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const TABLE: Record<string, { visible: boolean }> = { known: { visible: true } };
+      mockControl.values = { known: false };
+      const p = new LaunchDarklyProvider({ sdkKey: "sdk-1", flagFilter: (n) => TABLE[n].visible });
+      const received: unknown[] = [];
+      p.subscribe(ID_ALICE, (n) => received.push(n), await p.identify(ID_ALICE));
+
+      mockControl.values = { known: true, brand_new: true };
+      expect(() => mockControl.instance!._emit("update", { key: "brand_new" })).not.toThrow();
+      await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1));
+      mockControl.instance!._emit("update", { key: "brand_new" });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(received).toHaveLength(0); // keeps its last flags
+
+      TABLE.brand_new = { visible: false };
+      mockControl.instance!._emit("update", { key: "known" });
+      await vi.waitFor(() => expect(received).toEqual([{ known: { enabled: true, value: true } }]));
+    });
+
+    it("an update that arrives while a failing evaluation runs still gets its run", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      mockControl.values = { x: false };
+      const p = new LaunchDarklyProvider({ sdkKey: "sdk-1" });
+      const received: unknown[] = [];
+      p.subscribe(ID_ALICE, (n) => received.push(n), await p.identify(ID_ALICE));
+
+      let open!: () => void;
+      mockControl.evalGate = new Promise<void>((r) => { open = r; });
+      mockControl.evalError = new Error("store unavailable");
+      mockControl.instance!._emit("update", { key: "x" });
+      mockControl.values = { x: true };
+      mockControl.instance!._emit("update", { key: "x" }); // pending
+      const real = mockControl.instance!.allFlagsState.getMockImplementation()!;
+      mockControl.instance!.allFlagsState.mockImplementation(async (...args: unknown[]) => {
+        mockControl.evalError = null;
+        return real(...args);
+      });
+      open();
+      await vi.waitFor(() => expect(received).toEqual([{ x: { enabled: true, value: true } }]));
+    });
+
     it("an `update` event with no active buckets is a no-op", async () => {
       const p = new LaunchDarklyProvider({ sdkKey: "sdk-1" });
       await p.identify(ID_ALICE);
@@ -799,7 +861,7 @@ describe("LaunchDarklyProvider", () => {
   });
 
   describe("reload", () => {
-    it("re-evaluates against the SDK's current cache and updates the bucket baseline", async () => {
+    it("re-evaluates against the SDK's current cache and hands it to every subscriber once", async () => {
       mockControl.values = { x: false };
       const p = new LaunchDarklyProvider({ sdkKey: "sdk-1" });
       const initial = await p.identify(ID_ALICE);
@@ -810,10 +872,12 @@ describe("LaunchDarklyProvider", () => {
       const reloaded = await p.reload(ID_ALICE);
       expect(reloaded).toEqual({ fresh: { enabled: true, value: true } });
 
-      // Same-content `update` now sees the updated baseline and stays silent.
+      expect(received).toEqual([reloaded]);
+
+      // Same-content `update` stays silent.
       mockControl.instance!._emit("update", { key: "fresh" });
       await new Promise((r) => setTimeout(r, 20));
-      expect(received).toHaveLength(0);
+      expect(received).toHaveLength(1);
     });
 
     it("reload without an active bucket just returns the current evaluation", async () => {

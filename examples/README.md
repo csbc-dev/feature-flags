@@ -130,15 +130,32 @@ rules change the flag map, and **reload()** to force a fresh snapshot. The
   demo server with something like:
 
   ```ts
+  const cores = new WeakMap<object, FlagsCore>();
+
   createAuthenticatedWSS({
     port: 8080,
     auth0Domain: "your.auth0.domain",
     auth0Audience: "https://api.example.com/",
-    createCores: (user) => new FlagsCore({ provider, userContext: user }),
+    createCores: (user) => {
+      const core = new FlagsCore({ provider, userContext: user }); // identifies by itself
+      cores.set(user, core);
+      return core;
+    },
     // Re-identify on token refresh so targeting follows the latest claims.
-    onTokenRefresh: (core, user) => (core as FlagsCore).updateUserContext(user),
+    onTokenRefresh: (core, user) => {
+      cores.set(user, core as FlagsCore);
+      return (core as FlagsCore).updateUserContext(user);
+    },
+    // The provider is shared; each connection disposes only its own Core.
+    onEvent: (event) => {
+      if (event.type === "connection:close" && event.user) void cores.get(event.user)?.dispose();
+    },
   });
   ```
+
+  With a `userContext` the Core refuses `identify()` from the browser, so the
+  `identify("alice")` / `identify("bob")` buttons of these demos have no
+  counterpart there.
 
   See the package [README](../README.md) for the complete `createAuthenticatedWSS`
   options and the Flagsmith / Unleash / LaunchDarkly server setups.

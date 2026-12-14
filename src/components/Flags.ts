@@ -84,6 +84,8 @@ export class Flags extends HTMLElement {
   // wasted CPU/battery on long-lived pages with many mis-targeted
   // `<feature-flags>` elements. Paired with `_pendingTargetPollTimer`.
   private _pendingTargetTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  // Watches the attached session element itself — see `_watchSession()`.
+  private _sessionObserver: MutationObserver | null = null;
 
   // --- Attributes -----------------------------------------------------------
 
@@ -117,7 +119,10 @@ export class Flags extends HTMLElement {
 
   /**
    * Re-identify on the server. Delegates to the session proxy's
-   * `identify` command. Rejects if no session / proxy is attached.
+   * `identify` command. Rejects if no session / proxy is attached, and
+   * with `code: "FLAGS_IDENTIFY_NOT_ALLOWED"` when the Core takes its
+   * identity from an authenticated user context (its `allowIdentify`
+   * option).
    *
    * `attrs` crosses the wire, so it must be a JSON value: since
    * `@wc-bindable/remote` 0.10 the proxy rejects anything else (code
@@ -186,6 +191,12 @@ export class Flags extends HTMLElement {
 
   disconnectedCallback(): void {
     this._detach();
+    // Nothing is observed any more, so nothing is identified or loading.
+    // Deferred: an element that is only being moved is connected again by
+    // then, and should not blink on the way.
+    queueMicrotask(() => {
+      if (!this.isConnected) this._clearSessionState();
+    });
   }
 
   attributeChangedCallback(
@@ -200,14 +211,31 @@ export class Flags extends HTMLElement {
     queueMicrotask(() => {
       this._attrRestartScheduled = false;
       if (!this.isConnected) return;
-      this._detach();
-      this._attach();
+      this._reattach(false);
     });
   }
 
   // --- Private --------------------------------------------------------------
 
-  private _attach(): void {
+  /**
+   * Attach to whatever `target` names now. `lost` when the session element
+   * this one was attached to has left the document.
+   */
+  private _reattach(lost: boolean): void {
+    this._attach(lost);
+    // Bound to another live session, `bind()` has replayed its values. Not
+    // bound yet, `identified: true` would still be the previous session's.
+    // `flags` stay, as on a dropped transport.
+    if (!this._unbindProxy) this._clearSessionState();
+  }
+
+  /** `identified` and `loading` describe a live session. `flags` are kept. */
+  private _clearSessionState(): void {
+    this._setIdentified(false);
+    this._setLoading(false);
+  }
+
+  private _attach(lost = false): void {
     this._detach();
     const myGen = this._generation;
 
@@ -220,10 +248,11 @@ export class Flags extends HTMLElement {
       // mount, framework-ordered insertion). Observe the DOM and
       // retry resolution whenever nodes are added, self-disconnecting
       // the moment the target shows up or this element is torn down.
-      this._waitForTarget(myGen);
+      this._waitForTarget(myGen, lost);
       return;
     }
     this._sessionEl = session;
+    this._watchSession(session);
     this._setError(null);
 
     // Subscribe to future ready transitions so we pick up the proxy
@@ -245,12 +274,8 @@ export class Flags extends HTMLElement {
         // transport" contract), but `identified` / `loading` describe
         // the LIVE session state and would otherwise stay stuck at
         // their pre-drop values until a new proxy attaches and
-        // re-publishes. Scoped to the ready=false path so a target
-        // change re-attach (which also calls `_unbindFromProxy` via
-        // `_detach`) does NOT briefly flip `identified` / `loading`
-        // to false between detach and re-bind.
-        this._setIdentified(false);
-        this._setLoading(false);
+        // re-publishes.
+        this._clearSessionState();
       }
     };
     this._readyListener = listener;
@@ -261,6 +286,31 @@ export class Flags extends HTMLElement {
     if (session.ready) {
       this._bindToProxy();
     }
+  }
+
+  /**
+   * Re-attach when `session` stops being the element `target` names: it
+   * left the document, or its `id` changed. A framework that re-creates the
+   * session element (a changed key, a conditional block) puts a new element
+   * under the same id, and the old one never fires an event that says so —
+   * without this, the element went on observing the detached one, with the
+   * last flags on screen and no `error`.
+   *
+   * The callback runs once per batch of DOM changes and does two property
+   * reads. An element moved within one task is back by the time it runs.
+   */
+  private _watchSession(session: SessionLike): void {
+    const observer = new MutationObserver(() => {
+      if (session.isConnected && session.id === this.target) return;
+      this._reattach(true);
+    });
+    observer.observe(document, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["id"],
+    });
+    this._sessionObserver = observer;
   }
 
   private _bindToProxy(): void {
@@ -289,12 +339,36 @@ export class Flags extends HTMLElement {
     // element. `identified` / `loading` re-dispatches are deduped by
     // their setters, so only `flags` (intentionally never deduped, see
     // `_setFlags`) and `error` actually re-fire on a no-op re-bind.
+    //
+    // A new session starts out empty: its Core publishes `{}` with
+    // `identified: false` until the first evaluation is done. Taken over as
+    // it is, every reconnect would blank the flags that were on screen — a
+    // UI written as `!flag?.enabled` would flash its fallback each time the
+    // network hiccups. So until this session has been identified once, an
+    // empty map does not replace a filled one; it is held, and published
+    // should the identity turn out to have no flags at all.
+    let sessionIdentified = false;
+    let held: FlagMap | null = null;
     this._unbindProxy = bind(proxy, (name, value) => {
       switch (name) {
-        case "flags":
-          this._setFlags(_asFlagMap(value));
+        case "flags": {
+          const next = _asFlagMap(value);
+          if (!sessionIdentified && _isEmpty(next) && !_isEmpty(this._flags)) {
+            held = next;
+            break;
+          }
+          held = null;
+          this._setFlags(next);
           break;
+        }
         case "identified":
+          if (value === true) {
+            sessionIdentified = true;
+            if (held !== null) {
+              this._setFlags(held);
+              held = null;
+            }
+          }
           this._setIdentified(value === true);
           break;
         case "loading":
@@ -326,6 +400,10 @@ export class Flags extends HTMLElement {
     }
     this._readyListener = null;
     this._sessionEl = null;
+    if (this._sessionObserver) {
+      this._sessionObserver.disconnect();
+      this._sessionObserver = null;
+    }
     this._stopWaitingForTarget();
   }
 
@@ -334,13 +412,17 @@ export class Flags extends HTMLElement {
       this._pendingTargetObserver.disconnect();
       this._pendingTargetObserver = null;
     }
-    if (this._pendingTargetPollTimer) {
-      clearTimeout(this._pendingTargetPollTimer);
-      this._pendingTargetPollTimer = null;
-    }
+    this._stopPolling();
     if (this._pendingTargetTimeoutTimer) {
       clearTimeout(this._pendingTargetTimeoutTimer);
       this._pendingTargetTimeoutTimer = null;
+    }
+  }
+
+  private _stopPolling(): void {
+    if (this._pendingTargetPollTimer) {
+      clearTimeout(this._pendingTargetPollTimer);
+      this._pendingTargetPollTimer = null;
     }
   }
 
@@ -367,8 +449,13 @@ export class Flags extends HTMLElement {
    * before its session target (or before the session's property
    * upgrade) is fatal: the initial resolve failure sets `error` and
    * the element stays stuck at `flags={}` forever.
+   *
+   * The 30 s limit differs for a session that was there and left
+   * (`lost`): a page may take it out for minutes and bring it back, which
+   * worked as long as this element simply held on to it. The polling stops
+   * and the error says so, but the DOM observer stays.
    */
-  private _waitForTarget(myGen: number): void {
+  private _waitForTarget(myGen: number, lost: boolean): void {
     // No DOM to observe — bail. This keeps SSR / Node usage (where
     // `document` exists under happy-dom but may not have a `body`)
     // from throwing. Consumers in a live browser always have body.
@@ -457,6 +544,14 @@ export class Flags extends HTMLElement {
       /* v8 ignore start -- defensive: _stopWaitingForTarget clears this timer before generation can drift, so a stale myGen here is not deterministically reachable */
       if (this._generation !== myGen) return;
       /* v8 ignore stop */
+      if (lost) {
+        this._stopPolling();
+        this._setError(new Error(
+          `[@csbc-dev/feature-flags] <feature-flags>: the session element "${this.target}" left the document and was not replaced within 30s. ` +
+          "It is picked up again when an element with that id appears.",
+        ));
+        return;
+      }
       this._stopWaitingForTarget();
       this._setError(new Error(
         `[@csbc-dev/feature-flags] <feature-flags>: target "${this.target}" did not resolve within 30s; giving up. ` +
@@ -536,6 +631,10 @@ export class Flags extends HTMLElement {
       bubbles: true,
     }));
   }
+}
+
+function _isEmpty(map: FlagMap): boolean {
+  return Object.keys(map).length === 0;
 }
 
 function _asFlagMap(value: unknown): FlagMap {

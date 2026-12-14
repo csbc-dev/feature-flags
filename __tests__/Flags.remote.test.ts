@@ -10,6 +10,7 @@ import type {
 } from "@wc-bindable/remote";
 import { bootstrapFlags } from "../src/bootstrapFlags";
 import { FlagsCore } from "../src/core/FlagsCore";
+import { PROVIDER_FAILURE_MESSAGE } from "../src/raiseError";
 import { __resetDroppedValueWarnings } from "../src/freeze";
 import { InMemoryFlagProvider } from "../src/providers/InMemoryFlagProvider";
 import type { Flags } from "../src/components/Flags";
@@ -185,6 +186,27 @@ describe("<feature-flags> over a real @wc-bindable/remote session", () => {
     expect(logger.error).not.toHaveBeenCalled();
   });
 
+  it("a Core given only a user context fills the element, with no command sent", async () => {
+    // README "Server setup": createCores returns `new FlagsCore({ provider,
+    // userContext })` and neither side calls anything else.
+    const provider = new InMemoryFlagProvider({ flags: [{ key: "new_checkout", defaultValue: { enabled: true, value: null } }] });
+    const core = new FlagsCore({ provider, userContext: { sub: "auth0|alice" } });
+    const { el, logger } = await mount(core);
+    expect(el.flags).toEqual({ new_checkout: { enabled: true, value: null } });
+    expect(el.identified).toBe(true);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("identify() from the browser is refused with a code when the server knows the user", async () => {
+    const core = new FlagsCore({ provider: new InMemoryFlagProvider(), userContext: { sub: "auth0|alice" } });
+    const { el } = await mount(core);
+    await expect(el.identify("auth0|admin", { roles: ["admin"] })).rejects.toMatchObject({
+      code: "FLAGS_IDENTIFY_NOT_ALLOWED",
+    });
+    expect(el.identified).toBe(true);
+    expect(el.error).toBeNull();
+  });
+
   describe("identify()", () => {
     it("identify(userId) without attrs is not rejected and publishes the targeted flags", async () => {
       const core = new FlagsCore({
@@ -245,7 +267,7 @@ describe("<feature-flags> over a real @wc-bindable/remote session", () => {
       await settle();
 
       expect(el.error).toBeInstanceOf(Error);
-      expect(el.error?.message).toBe("network down");
+      expect(el.error?.message).toBe(PROVIDER_FAILURE_MESSAGE);
       expect(el.error?.name).toBe("TypeError");
       expect((el.error as Error & { code?: unknown }).code).toBe("ECONNREFUSED");
       expect(el.identified).toBe(false);
@@ -270,7 +292,7 @@ describe("<feature-flags> over a real @wc-bindable/remote session", () => {
       const { el, logger } = await mount(core);
 
       expect(el.error).toBeInstanceOf(Error);
-      expect(el.error?.message).toBe("network down");
+      expect(el.error?.message).toBe(PROVIDER_FAILURE_MESSAGE);
       expect(el.error?.name).toBe("TypeError");
       expect(el.identified).toBe(false);
       // A non-JsonValue `error` would have been listed in `getterFailures`.
@@ -287,7 +309,7 @@ describe("<feature-flags> over a real @wc-bindable/remote session", () => {
       await settle();
 
       expect(el.error).toBeInstanceOf(Error);
-      expect(el.error?.message).toBe("string-failure");
+      expect(el.error?.message).toBe(PROVIDER_FAILURE_MESSAGE);
       expect(el.error?.name).toBe("Error");
       expect(logger.warn).not.toHaveBeenCalled();
     });
@@ -306,7 +328,7 @@ describe("<feature-flags> over a real @wc-bindable/remote session", () => {
 
       expect(el.error).toBeInstanceOf(Error);
       expect(el.error?.name).toBe("Error");
-      expect(el.error?.message).toBe("unserializable error value");
+      expect(el.error?.message).toBe(PROVIDER_FAILURE_MESSAGE);
       expect(el.loading).toBe(false);
       expect(el.identified).toBe(false);
       expect(el.flags).toEqual({});
@@ -320,7 +342,7 @@ describe("<feature-flags> over a real @wc-bindable/remote session", () => {
 
   describe("FlagsCore.originalError — the original exception stays on the server", () => {
     const DECLARED = FlagsCore.wcBindable.properties.map((p) => p.name);
-    const PLAIN = { name: "FlagServiceError", message: "upstream refused", code: "ECONNREFUSED" };
+    const PLAIN = { name: "FlagServiceError", message: PROVIDER_FAILURE_MESSAGE, code: "ECONNREFUSED" };
 
     /** A provider error with a cause and a field only the instance has. */
     function providerError(): Error & { code: string; cause: unknown; requestId: string } {
@@ -380,7 +402,7 @@ describe("<feature-flags> over a real @wc-bindable/remote session", () => {
       expect(el.error).toBeInstanceOf(Error);
       expect(el.error).not.toBe(original);
       expect(el.error?.name).toBe("FlagServiceError");
-      expect(el.error?.message).toBe("upstream refused");
+      expect(el.error?.message).toBe(PROVIDER_FAILURE_MESSAGE);
       expect((el.error as Error & { code?: unknown }).code).toBe("ECONNREFUSED");
       expect((el.error as Error & { cause?: unknown }).cause).toBeUndefined();
       expect((el.error as Error & { requestId?: unknown }).requestId).toBeUndefined();
@@ -433,7 +455,7 @@ describe("<feature-flags> over a real @wc-bindable/remote session", () => {
       expect(sync.getterFailures).toBeUndefined();
       expect(JSON.stringify(wire.received)).not.toContain("originalError");
       expectNoInstanceDetails(JSON.stringify(wire.received));
-      expect(el.error?.message).toBe("upstream refused");
+      expect(el.error?.message).toBe(PROVIDER_FAILURE_MESSAGE);
       expect(logger.warn).not.toHaveBeenCalled();
     });
 
@@ -515,7 +537,7 @@ describe("<feature-flags> over a real @wc-bindable/remote session", () => {
 
       expect(el.error).toBeInstanceOf(Error);
       expect(el.error?.name).toBe("TypeError");
-      expect(el.error?.message).toBe("flag store closed");
+      expect(el.error?.message).toBe(PROVIDER_FAILURE_MESSAGE);
       expect(el.loading).toBe(false);
       expect(el.identified).toBe(false);
       expect(el.flags).toEqual({});

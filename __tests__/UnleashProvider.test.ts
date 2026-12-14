@@ -132,6 +132,19 @@ describe("UnleashProvider", () => {
       expect(mockControl.constructor).not.toHaveBeenCalled();
     });
 
+    it("rejects intervals the SDK cannot run on", () => {
+      const make = (o: object) => () => new UnleashProvider({ url: "http://u", appName: "app", ...o });
+      // 0: never fetches, never becomes ready.
+      expect(make({ refreshInterval: 0 })).toThrow(/refreshInterval.*positive/);
+      // The SDK waits up to 11 intervals after failures.
+      expect(make({ refreshInterval: 195_225_786 })).not.toThrow();
+      expect(make({ refreshInterval: 195_225_787 })).toThrow(/refreshInterval.*at most/);
+      expect(make({ metricsInterval: 0 })).not.toThrow();
+      expect(make({ metricsInterval: 2 ** 31 })).toThrow(/metricsInterval/);
+      expect(make({ initializationTimeoutMs: 0 })).toThrow(/initializationTimeoutMs/);
+      expect(make({ initializationTimeoutMs: 2 ** 31 })).toThrow(/initializationTimeoutMs/);
+    });
+
     it("rejects non-finite or negative refreshInterval at construction", () => {
       expect(() => new UnleashProvider({ url: "http://u", appName: "app", refreshInterval: -1 })).toThrow(/refreshInterval/);
       expect(() => new UnleashProvider({ url: "http://u", appName: "app", refreshInterval: NaN })).toThrow(/refreshInterval/);
@@ -273,6 +286,23 @@ describe("UnleashProvider", () => {
       mockControl.instance!.isEnabled.mockReturnValue(false);
       const map = await ident;
       expect(Object.keys(map)).toEqual(["public_nav"]);
+    });
+
+    it("gives up when the SDK never becomes ready, and starts over on the next call", async () => {
+      // For 404 / 429 / 5xx, or no answer, the SDK emits nothing and retries
+      // for good; identify() used to stay `loading` with no `error`.
+      mockControl.autoReady = false;
+      const p = new UnleashProvider({ url: "http://u", appName: "app", initializationTimeoutMs: 20 });
+      const stuck = mockControl.instance!;
+      await expect(p.identify(ID_ALICE)).rejects.toThrow(/did not become ready within 20 ms/);
+      expect(stuck.destroy).toHaveBeenCalledTimes(1);
+      stuck._emit("ready"); // too late: detached
+      stuck._emit("error", new Error("late"));
+
+      mockControl.autoReady = true;
+      mockControl.instance = buildInstance();
+      configureDefaultToggles();
+      await expect(p.identify(ID_ALICE)).resolves.toHaveProperty("new_checkout");
     });
 
     it("rejects when the SDK emits an error before ready", async () => {
@@ -804,6 +834,41 @@ describe("UnleashProvider", () => {
       expect(mockControl.constructor).not.toHaveBeenCalled();
     });
 
+    it("a contextBuilder that throws for one identity does not cost the others the update", async () => {
+      // The throw left the fan-out loop, so every identity after that one
+      // kept its old flags for as long as it went on throwing.
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      let broken = false;
+      const p = new UnleashProvider({
+        url: "http://u",
+        appName: "app",
+        contextBuilder: (id) => {
+          if (broken && id.userId === "mallory") throw new Error("no such user");
+          return { userId: id.userId };
+        },
+      });
+      const got: Record<string, unknown[]> = { alice: [], mallory: [], zoe: [] };
+      for (const userId of Object.keys(got)) {
+        p.subscribe({ userId }, (n) => got[userId].push(n), await p.identify({ userId }));
+      }
+      const flip = (name: string) => {
+        mockControl.instance!.getFeatureToggleDefinitions.mockReturnValue([{ name }]);
+        mockControl.instance!._emit("changed");
+      };
+      broken = true;
+      flip("one");
+      flip("two");
+      expect([got.alice.length, got.mallory.length, got.zoe.length]).toEqual([2, 0, 2]);
+      expect(warn).toHaveBeenCalledTimes(1); // once, not per update
+
+      broken = false;
+      flip("three");
+      expect(got.mallory).toHaveLength(1);
+      broken = true;
+      flip("four");
+      expect(warn).toHaveBeenCalledTimes(2);
+    });
+
     it("subscribe throws after dispose", async () => {
       const p = new UnleashProvider({ url: "http://u", appName: "app" });
       await p.identify(ID_ALICE);
@@ -813,7 +878,7 @@ describe("UnleashProvider", () => {
   });
 
   describe("reload", () => {
-    it("re-evaluates against the SDK's current cache and updates the bucket baseline", async () => {
+    it("re-evaluates against the SDK's current cache and hands it to every subscriber once", async () => {
       const p = new UnleashProvider({ url: "http://u", appName: "app" });
       const initial = await p.identify(ID_ALICE);
       const received: unknown[] = [];
@@ -825,9 +890,11 @@ describe("UnleashProvider", () => {
       const reloaded = await p.reload(ID_ALICE);
       expect(reloaded).toEqual({ fresh: { enabled: true, value: null } });
 
-      // A same-content `changed` now sees the updated baseline and stays silent.
+      expect(received).toEqual([reloaded]);
+
+      // A same-content `changed` stays silent.
       mockControl.instance!._emit("changed");
-      expect(received).toHaveLength(0);
+      expect(received).toHaveLength(1);
     });
 
     it("reload without an active bucket just returns the current evaluation", async () => {

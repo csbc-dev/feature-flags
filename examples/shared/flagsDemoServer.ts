@@ -286,6 +286,9 @@ export function createFlagsDemoServer(options: FlagsDemoServerOptions): void {
       clearInterval(timer);
       shell.dispose();
       void core.dispose();
+      // Ours to end: this demo builds one provider per connection. With a
+      // provider shared by all of them, do this once, on shutdown.
+      provider.dispose();
     });
 
     console.log("[demo-server] client connected");

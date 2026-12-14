@@ -115,7 +115,7 @@ Case C is **a first-class case**, not a deviation from CSBC. It arises whenever 
 
 ### Position of this package
 
-`@csbc-dev/feature-flags` is **Case B2**: every flag-evaluation decision (provider SDK integration, targeting-rule evaluation, identity management, change notification) lives in `FlagsCore` (Core, `EventTarget`) on the server side. The `<feature-flags>` element (Shell, `HTMLElement`) is a pure **observation-only adapter** that subscribes over a remote session and republishes the evaluation results locally. The Shell is given no command surface (no mutating methods) — the truth of the flags is always centralized in the server-side Core, so confidential flags and paid SDK keys are never exposed to the client.
+`@csbc-dev/feature-flags` is **Case B2**: every flag-evaluation decision (provider SDK integration, targeting-rule evaluation, identity management, change notification) lives in `FlagsCore` (Core, `EventTarget`) on the server side. The `<feature-flags>` element (Shell, `HTMLElement`) is a pure **observation-only adapter** that subscribes over a remote session and republishes the evaluation results locally. The Shell decides nothing: it forwards two commands, and `identify` is refused by a Core that has an authenticated user context (see [Lifecycle and identity](#lifecycle-and-identity--do-not-simplify-these)). Paid SDK keys never reach the client; flag names do, unless the provider's filter keeps them back.
 
 Reference: [csbc-dev/arch (formerly hawc)](https://github.com/csbc-dev/arch/blob/main/README.md)
 
@@ -128,7 +128,8 @@ Reference: [csbc-dev/arch (formerly hawc)](https://github.com/csbc-dev/arch/blob
 ### Public surface
 
 - **Output state**: `flags` (a frozen `Record<string, FlagValue>` map), `identified`, `loading`, `error`.
-- **Input / commands**: `identify(userId, attrs?)` (`attrs` must be a JSON value), `reload()`.
+- **Commands**: `reload()`; `identify(userId, attrs?)` (`attrs` must be a JSON value), only for a Core without a `userContext` or with `allowIdentify: true`.
+- **Server-side API, not declared**: `updateUserContext(user)`, `ensureIdentified()`, `dispose()`, `originalError`.
 - **Custom element**: `<feature-flags>` (Shell). Consumed declaratively from HTML, e.g. `data-wcs="flags: currentFlags; identified: flagsReady"`.
 
 The browser holds no SDK, no targeting logic, and no flag-service credentials. Everything runs server-side inside `FlagsCore`; the Shell only re-dispatches the bindable surface received over a `RemoteCoreProxy`.
@@ -183,17 +184,39 @@ Consumers access flags by dotted path: `values.flags.new_checkout_flow.enabled`.
 
 `FlagProvider` (defined in [src/types.ts](src/types.ts)) normalizes Flagsmith / Unleash / LaunchDarkly / in-memory implementations into:
 
-- `subscribe(identity, onChange) → unsubscribe` — push-based per-identity flag stream.
-- `evaluate(identity)` — initial fetch.
-- `dispose()` — release SDK handles.
+- `identify(identity)` — initial fetch. `reload(identity)` — fetch again.
+- `subscribe(identity, onChange, initial?, onHealth?) → unsubscribe` — push-based per-identity flag stream. `onHealth` reports background updates that keep failing, and `null` when they work again.
+- `dispose()` — release SDK handles. Called by whoever constructed the provider, never by a Core.
+
+[src/providers/_fanOut.ts](src/providers/_fanOut.ts) holds the delivery the three SDK-backed providers share.
 
 `FlagsCore` only depends on this interface, so swapping providers is a constructor-arg change. The default `valueShape` is `"wrapped"` (`{ enabled, value }`) so a single binding template works across every provider; LaunchDarkly's `"raw"` shape is opt-in for LD-only frontends.
 
 ### Error contract
 
-- **Provider failures** (`identify` / `subscribe` / `reload`) are published to the `error` / `feature-flags:error` channel and clear `loading`. Bind the state — do not `try / catch` these.
-- **Transport failures** are handled one layer up by `<auth0-session>`; the last-known flag map is retained until a fresh session lights up.
-- **Precondition violations** (missing provider, dispose-after-use) throw synchronously.
+- **Provider failures** (`identify` / `subscribe` / `reload`) are published to the `error` / `feature-flags:error` channel and clear `loading`. Bind the state — do not `try / catch` these. The next attempt or the next pushed update clears `error`.
+- **Transport failures** are handled one layer up by `<auth0-session>`; the last-known flag map is retained until a fresh session has been identified.
+- **Precondition violations** throw from constructors and `setConfig`; from `identify()` / `reload()`, which are `async`, they reject.
+
+### Lifecycle and identity — do not "simplify" these
+
+Each of these replaced something that looked simpler and failed without an `error`. The decisions and what led to them are in [docs/branch-ledger/](docs/branch-ledger/README.md). Pinned by `__tests__/FlagsCore.lifecycle.test.ts` unless noted.
+
+- **The constructor starts the identify** for a `userContext`, in a microtask. Nothing else does: the Shell sends only `sync`, and the auth layer does not know `ensureIdentified()`. The microtask lets the caller attach its `feature-flags:error` listener or call `identify()` first.
+- **`FlagsCore.dispose()` never disposes the provider.** One provider serves every connection; disposing it with the first Core that closed ended everybody's flags. It also does not wait for calls in flight — unsubscribing after a call that never answers is never.
+- **`identify()` is refused when the Core has a `userContext`**, unless `allowIdentify: true`. It is a declared command, so its caller is any connected browser. The check is strict about booleans, and the Core cannot tell server code from a client. `updateUserContext()` must stay undeclared.
+- **`updateUserContext()` compares the whole current identity**, attributes included (`identityKey`), not the user id.
+- **Check `_generation` after every state write**, not only after an `await`. A write dispatches synchronously and a listener may re-identify or dispose. `_runIdentify`, `_commit`, `reload` and `_subscribe` all do; a new step needs the same line.
+- **`identified` goes `false` when the identity changes**, at the start, while `flags` stay. `identified === true` means "these flags are the current identity's".
+- **A failed identify is retried** with a doubling, jittered delay (1 s → 60 s) and no attempt limit. Retries leave `loading` and `error` alone and publish only a failure that reads differently.
+- **`error.message` is public text.** `_toErrorInfo` passes a message on only for errors marked by `markOwnError` ([src/raiseError.ts](src/raiseError.ts)); `raiseError` marks its own. Never quote a caught error in a `raiseError` message — pass it as `cause`. Never mark an SDK's error.
+- **Each subscriber has its own baseline** (`SubscriberEntry.last`), and `reload()` delivers to every subscriber of the identity. A baseline per bucket read "no change" for a second tab that was behind. Pinned by `a late subscriber's initial is its own baseline …` and `reload() reaches every subscriber …` in `__tests__/FlagsmithProvider.test.ts`.
+- **Host functions are contained per identity** (`contextBuilder`, `toggleFilter`, `flagFilter`) on background updates. LaunchDarkly calls the filter inside the SDK's event dispatch, where a throw ends the process.
+- **FlagsmithProvider drops a local-evaluation client that never answered** (`_discardUnstarted`): `flagsmith-nodejs` 5 keeps the rejected promise of its first environment fetch for good.
+- **UnleashProvider bounds the wait for `ready`** and rejects `refreshInterval: 0`: the SDK emits nothing for 404 / 429 / 5xx, and never fetches with 0.
+- **Every timer option has an upper bound** ([src/providers/_validate.ts](src/providers/_validate.ts)). Above 2^31 - 1 ms a timer fires every millisecond. Unleash's is an eleventh of that, for the SDK's back-off.
+- **`<feature-flags>` holds back an empty map until the session has been identified once**, so a reconnect does not blank the flags, and **watches the session element itself** (`_watchSession`), so a re-created one is followed. Pinned by `across a reconnect` and `when the session element changes under it` in `__tests__/Flags.test.ts`.
+- **`maxFlagsBytes`** refuses a map the client transport would drop in silence.
 
 ### JSON-only wire (`@wc-bindable/remote` 0.10 and later) — do not "simplify" these
 
@@ -205,14 +228,14 @@ Since remote 0.10 both proxies validate values as strict JSON instead of coercin
   - It stores the instance in `_errorSource` and the `_toErrorInfo` reduction in `_error` *before* dispatching `feature-flags:error`, so a listener on the Core can log it. It is `null` exactly when `error` is.
   - Never add it to `FLAGS_WC_BINDABLE`: declaring it would push the instance (stack, cause, extra fields) to every client through `sync` / `update`, and as an `Error` it would also be dropped as a non-JsonValue. Pinned by `FlagsCore.originalError — …` in `__tests__/Flags.remote.test.ts` and `originalError — …` in `__tests__/FlagsCore.test.ts`.
 - **`_toError` / `_toErrorInfo` (Core), `_asErrorOrNull` (Shell) and UnleashProvider's `_initError` never throw.** They run inside `catch` blocks, the `bind()` callback or an already-settled `onError`. A throw there used to leave `loading` stuck `true`, `error` unset, the element unbound, or the init promise pending forever.
-  - A value that `String()` / `instanceof` rejects becomes `Error("unserializable error value")` (the same text as `@csbc-dev/ami-voice`).
-  - A provider `Error` with an unreadable `name` / `message` / `code` is published as `{ name: "Error", message: "unserializable error value" }`, while `originalError` keeps the instance.
+  - A value that `String()` / `instanceof` rejects becomes `Error("unserializable error value")` on `originalError` (the same text as `@csbc-dev/ami-voice`).
+  - A provider `Error` with an unreadable `name` / `code` is published under the name `"Error"`, while `originalError` keeps the instance.
   - A bare symbol is NOT a failure (`String(Symbol())` works).
   - Never "simplify" these back to a bare `String(err)`. Pinned by `a failure that cannot be turned into a string — …` in `__tests__/FlagsCore.test.ts`.
 - **`deepCloneAndFreeze` ([src/freeze.ts](src/freeze.ts)) normalizes flag values to JSON** the way `JSON.stringify` would (drop `undefined` / function / symbol entries, `null` in arrays, non-finite → `null`, bigint → string). One bad leaf would otherwise drop the whole `flags` map on the wire.
 - **`deepCloneAndFreeze` treats an unreadable value as having no JSON form, and throws only for a map that is not an object of flags or that `Object.keys` rejects.** The not-an-object error is a TypeError naming the type, never the value: it crosses the wire as `error`.
   - Below the top level, a throwing getter / Proxy `get` trap, a revoked Proxy, or a throwing `ownKeys` / `getOwnPropertyDescriptor` trap is dropped (`null` in an array), like `undefined`. A top-level map that cannot be enumerated (revoked Proxy, throwing trap, `null` / `undefined`) throws as is.
-  - Every `_publishFlags` call with a provider's map runs inside the `try` of the identify / reload / push that delivered it (`_doIdentify`, `reload`, the `subscribe` callback). Never move it out: outside the try, `identify()` rejected with `loading` stuck `true` and `error` unset, and a push threw into the provider's fan-out.
+  - Every `_publishFlags` call with a provider's map runs inside the `try` of the identify / reload / push that delivered it (`_runIdentify`, `_retryIdentify`, `reload`, `_onPush`). Never move it out: outside the try, `identify()` rejected with `loading` stuck `true` and `error` unset, and a push threw into the provider's fan-out.
   - Below the top level, a `RangeError` (what running out of stack throws, e.g. a getter's own deep recursion, or a caller already deep in the stack) is rethrown to the top-level entry, which drops the whole flag. The check is `instanceof RangeError` inside its own `try`, never a message regex: out of stack, V8 reports the regex compile as a `SyntaxError`. Pinned by `values that cannot be read` and the `never a cut chain` test in `__tests__/freeze.test.ts` and `a flag map that cannot be read — …` in `__tests__/FlagsCore.test.ts`.
   - Values dropped as unreadable or too deep are logged with one `console.warn` per call, paths only (`flags.x.value[2]`), once per path per process (bounded at 100 paths; `__resetDroppedValueWarnings` for tests). Never pass the value or the caught error to the warning, and never turn it into `error`.
   - `MAX_WIRE_DEPTH` (256, the map itself is level 1) mirrors remote's `DEFAULT_WIRE_MAX_DEPTH`. A flag past it is dropped whole via the `TOO_DEEP` sentinel, which unwinds like a `RangeError`; never cut a value at the limit. Pinned by `values nested deeper than the wire carries` (freeze.test) and `a flag nested deeper than the wire's maxDepth …` (Flags.remote.test).

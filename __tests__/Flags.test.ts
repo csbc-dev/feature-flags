@@ -978,4 +978,185 @@ describe("<feature-flags>", () => {
     proxy.dispatchEvent(new CustomEvent(PROXY_EVENT_PREFIX + "futureSurface", { detail: "hi" }));
     expect(el.flags).toEqual({});
   });
+
+  describe("when the session element changes under it", () => {
+    /** A session that is ready, identified and carries `flags`. */
+    function liveSession(flags: FlagMap, id = "sess"): MockSession {
+      const s = makeSession(id);
+      s.proxy!._publish("flags", flags);
+      s.proxy!._publish("identified", true);
+      s.setReady(true);
+      return s;
+    }
+    const domSettled = () => new Promise<void>((r) => setTimeout(r, 0));
+
+    it("a replaced session element is picked up", async () => {
+      // A framework that re-creates <auth0-session> (a changed key, a
+      // conditional block) puts a new element under the same id. The old one
+      // was observed for good: stale flags, no error, no way to notice.
+      const old = liveSession({ v: "old" });
+      const el = makeFlagsEl();
+      await flush();
+      expect(el.flags).toEqual({ v: "old" });
+
+      old.setReady(false);
+      old.remove();
+      liveSession({ v: "new" });
+      await domSettled();
+      expect(el.flags).toEqual({ v: "new" });
+      expect(el.identified).toBe(true);
+      expect(el.error).toBeNull();
+
+      old.proxy!._publish("flags", { v: "from the detached one" });
+      expect(el.flags).toEqual({ v: "new" });
+    });
+
+    it("a session that moves within one task is kept", async () => {
+      const s = liveSession({ v: 1 });
+      const el = makeFlagsEl();
+      await flush();
+      const events: unknown[] = [];
+      for (const t of ["flags-changed", "identified-changed", "error"]) el.addEventListener(`feature-flags:${t}`, (e) => events.push(e));
+      const box = document.createElement("div");
+      document.body.appendChild(box);
+      box.appendChild(s);
+      await domSettled();
+      expect(events).toEqual([]);
+      s.proxy!._publish("flags", { v: 2 });
+      expect(el.flags).toEqual({ v: 2 });
+    });
+
+    it("an id that moves to another element moves the binding", async () => {
+      const a = liveSession({ v: "a" });
+      const b = liveSession({ v: "b" }, "other");
+      const el = makeFlagsEl();
+      await flush();
+      a.id = "retired";
+      b.id = "sess";
+      await domSettled();
+      expect(el.flags).toEqual({ v: "b" });
+    });
+
+    it("a session gone for longer than 30 s is still picked up when it returns", async () => {
+      vi.useFakeTimers();
+      try {
+        const s = liveSession({ v: 1 });
+        const el = makeFlagsEl();
+        await vi.advanceTimersByTimeAsync(0);
+        s.remove();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(el.error?.message).toMatch(/did not resolve/);
+        expect(el.identified).toBe(false);
+        expect(el.flags).toEqual({ v: 1 }); // the last known ones
+
+        await vi.advanceTimersByTimeAsync(31_000);
+        expect(el.error?.message).toMatch(/left the document and was not replaced within 30s/);
+        expect(vi.getTimerCount()).toBe(0); // no more polling
+
+        await vi.advanceTimersByTimeAsync(600_000);
+        document.body.appendChild(s);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(el.error).toBeNull();
+        expect(el.identified).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("does not go on saying `identified` for a session it left", async () => {
+      const s = liveSession({ v: 1 });
+      s.proxy!._publish("loading", true);
+      const el = makeFlagsEl();
+      await flush();
+      expect([el.identified, el.loading]).toEqual([true, true]);
+
+      makeSession("not-ready-yet");
+      el.target = "not-ready-yet";
+      await flush();
+      expect([el.identified, el.loading]).toEqual([false, false]);
+      expect(el.flags).toEqual({ v: 1 });
+    });
+
+    it("switching between two live sessions does not blink", async () => {
+      liveSession({ v: 1 });
+      liveSession({ v: 2 }, "second");
+      const el = makeFlagsEl();
+      await flush();
+      const seen: unknown[] = [];
+      el.addEventListener("feature-flags:identified-changed", (e) => seen.push((e as CustomEvent).detail));
+      el.target = "second";
+      await flush();
+      expect(el.flags).toEqual({ v: 2 });
+      expect(seen).toEqual([]);
+    });
+
+    it("removed from the document it is neither identified nor loading; moved, it does not blink", async () => {
+      liveSession({ v: 1 });
+      const el = makeFlagsEl();
+      await flush();
+      const seen: unknown[] = [];
+      el.addEventListener("feature-flags:identified-changed", (e) => seen.push((e as CustomEvent).detail));
+      const box = document.createElement("div");
+      document.body.appendChild(box);
+      box.appendChild(el);
+      await flush();
+      expect(seen).toEqual([]);
+      el.remove();
+      await flush();
+      expect(seen).toEqual([false]);
+      expect(el.flags).toEqual({ v: 1 });
+    });
+  });
+
+  describe("across a reconnect", () => {
+    /** Drop the transport and come back with a new proxy, as <auth0-session> does. */
+    async function reconnect(s: MockSession): Promise<void> {
+      s.setReady(false);
+      s.attachProxy();
+      s.proxy!._publish("flags", {});
+      s.proxy!._publish("identified", false);
+      s.setReady(true);
+      await flush();
+    }
+
+    async function connected() {
+      const s = makeSession();
+      s.proxy!._publish("flags", { v: 1 });
+      s.proxy!._publish("identified", true);
+      s.setReady(true);
+      const el = makeFlagsEl();
+      await flush();
+      const seen: unknown[] = [];
+      el.addEventListener("feature-flags:flags-changed", (e) => seen.push((e as CustomEvent).detail));
+      return { s, el, seen };
+    }
+
+    it("keeps the flags until the new session has evaluated its own", async () => {
+      // The new Core starts at `{}`. Published as it came, every network
+      // hiccup blanked the map, and `!flag?.enabled` flashed its fallback.
+      const { s, el, seen } = await connected();
+      await reconnect(s);
+      expect(el.flags).toEqual({ v: 1 });
+      expect(el.identified).toBe(false);
+      s.proxy!._publish("flags", { v: 2 });
+      s.proxy!._publish("identified", true);
+      expect(seen).toEqual([{ v: 2 }]);
+    });
+
+    it("publishes an empty map once it is the new identity's real one", async () => {
+      const { s, el, seen } = await connected();
+      await reconnect(s);
+      s.proxy!._publish("identified", true);
+      expect(seen).toEqual([{}]);
+      expect(el.flags).toEqual({});
+      expect(el.identified).toBe(true);
+    });
+
+    it("a failed identify later in the session still empties the map", async () => {
+      const { s, el } = await connected();
+      s.proxy!._publish("identified", false);
+      s.proxy!._publish("flags", {});
+      expect(el.flags).toEqual({});
+    });
+  });
 });

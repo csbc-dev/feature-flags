@@ -14,6 +14,7 @@ export type {
   FlagValue,
   FlagIdentity,
   FlagProvider,
+  FlagSubscriptionHealth,
   FlagUnsubscribe,
   FlagsCoreOptions,
   FlagsErrorInfo,

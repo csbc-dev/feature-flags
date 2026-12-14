@@ -135,8 +135,17 @@ export type FlagUnsubscribe = () => void;
  *   than spamming `reload()`. The InMemory and Flagsmith providers do
  *   perform a real re-fetch. See each provider's `reload()` for the
  *   exact behaviour.
+ *   A provider that shares state between subscriptions of one identity
+ *   also hands the fetched map to those subscriptions' `onChange`, the
+ *   caller's own included, so two sessions of one user do not drift apart.
+ * - `onHealth`, when the caller passes it, reports that background updates
+ *   keep failing (the failure) and that they work again (`null`). A
+ *   provider decides what "keep" means and reports each change once.
+ *   Optional on both sides: a provider that cannot tell never calls it.
  * - `dispose()` releases any provider-owned resources (polling timer,
- *   open SSE connection, SDK client). Called from {@link FlagsCore.dispose}.
+ *   open SSE connection, SDK client). Called by whoever constructed the
+ *   provider, when no Core uses it any more. {@link FlagsCore.dispose} does
+ *   NOT call it: one provider normally serves every connection.
  */
 export interface FlagProvider {
   identify(identity: FlagIdentity): Promise<FlagMap>;
@@ -144,10 +153,18 @@ export interface FlagProvider {
     identity: FlagIdentity,
     onChange: (next: FlagMap) => void,
     initial?: FlagMap,
+    onHealth?: FlagSubscriptionHealth,
   ): FlagUnsubscribe;
   reload(identity: FlagIdentity): Promise<FlagMap>;
   dispose?(): Promise<void> | void;
 }
+
+/**
+ * Receives the state of a subscription's background updates: the failure
+ * once they keep failing, `null` once they work again. See
+ * {@link FlagProvider}.
+ */
+export type FlagSubscriptionHealth = (failure: unknown) => void;
 
 /**
  * Minimal shape of the `UserContext` produced by
@@ -179,17 +196,50 @@ export interface FlagsCoreOptions {
   provider: FlagProvider;
   /**
    * Auth0-derived user context, if available. When provided, the Core
-   * auto-identifies on first use — no explicit `identify()` call is
-   * required from the client. Applications without Auth0 (or running
+   * identifies with it on its own, right after the code that constructed
+   * it has run — no `identify()` or `ensureIdentified()` call is needed
+   * from the server or the client. Applications without Auth0 (or running
    * anonymously) can omit this and call `identify()` themselves.
+   *
+   * `sub` must be a non-empty string.
    */
   userContext?: UserContextLike;
+  /**
+   * Whether `identify()` may replace the identity. Defaults to `false`
+   * when the Core has a `userContext` and `true` when it has none.
+   *
+   * `identify` is a declared command, so any connected browser can invoke
+   * it with any `userId` and `attrs`. With an authenticated user context
+   * that would let a signed-in user read the flags of anybody else, or
+   * claim `roles: ["admin"]`. Server code that has a new identity calls
+   * `updateUserContext()`, which is not a command.
+   *
+   * The Core cannot tell who called the method, so this also decides for
+   * server code that calls `identify()` directly.
+   */
+  allowIdentify?: boolean;
+  /**
+   * Largest flag map to publish, in bytes of its JSON form. Defaults to
+   * 1 MiB less 4 KiB: `@wc-bindable/remote`'s client transport drops a
+   * larger frame without telling either side, which would leave the
+   * browser on its old map with no `error`. A map over the limit is a
+   * provider failure instead.
+   *
+   * Raise it together with the client transport's `maxFrameBytes`;
+   * `Infinity` turns the check off (a Core used in-process).
+   */
+  maxFlagsBytes?: number;
 }
 
 /**
  * JSON-safe description of a provider failure: the value of
  * {@link FlagsCore.error} and the `detail` of the Core's
  * `feature-flags:error` event. Frozen; never mutated in place.
+ *
+ * `message` is the failure's own text only when this package wrote it. The
+ * text of an SDK's or a custom provider's error can hold upstream URLs,
+ * file paths or credentials, so the browser gets a fixed sentence instead
+ * and the server reads the real one from {@link FlagsCore.originalError}.
  *
  * Plain data rather than an `Error` instance because `error` is a
  * bindable property that crosses the `@wc-bindable/remote` wire, and the
@@ -266,8 +316,22 @@ export interface UnleashProviderOptions {
   instanceId?: string;
   /** Target environment (`"development"`, `"production"`, …). */
   environment?: string;
-  /** Upstream polling interval in ms. Passed directly to the SDK. */
+  /**
+   * Upstream polling interval in ms. Passed directly to the SDK. Must be
+   * positive: with `0` the SDK does not fetch even once, so there would be
+   * nothing to evaluate. At most 195_225_786 (about 54 hours), because the
+   * SDK waits up to 11 intervals after repeated failures and a timer
+   * cannot hold more than 2^31 - 1 ms.
+   */
   refreshInterval?: number;
+  /**
+   * How long to wait for the SDK's first successful fetch, in ms. Default
+   * 5_000. The SDK itself waits without a limit (and reports nothing) while
+   * the server answers 404 / 429 / 5xx or does not answer. On timeout
+   * `identify()` rejects and the Provider destroys the half-built client;
+   * the next attempt builds a new one.
+   */
+  initializationTimeoutMs?: number;
   /** Metrics-posting interval in ms. Passed directly to the SDK. */
   metricsInterval?: number;
   /** Custom HTTP headers for upstream requests. */
@@ -445,8 +509,9 @@ export interface LaunchDarklyProviderOptions {
    */
   stream?: boolean;
   /**
-   * Polling interval in seconds when `stream` is `false`. Forwarded to
-   * the SDK's `pollInterval`. Ignored when streaming is enabled.
+   * Polling interval in SECONDS when `stream` is `false` — not ms like
+   * the other providers' intervals. Forwarded to the SDK's `pollInterval`,
+   * which raises anything below 30 to 30. Ignored when streaming is enabled.
    */
   pollInterval?: number;
   /** Suppress analytics events. Forwarded to the SDK's `sendEvents`. */
@@ -506,14 +571,26 @@ export interface FlagsmithProviderOptions {
    * throughput or when Flagsmith API latency is unacceptable.
    */
   enableLocalEvaluation?: boolean;
-  /** Local-evaluation refresh interval in seconds (default 60). */
+  /**
+   * Local-evaluation refresh interval in seconds (default 60, which is also
+   * what the SDK makes of `0`). With local evaluation this bounds how fresh
+   * ANY result is: polling and `reload()` evaluate against the environment
+   * the SDK last pulled.
+   */
   environmentRefreshIntervalSeconds?: number;
   /**
    * Polling interval in milliseconds for detecting remote flag changes
    * per identity. Default 30_000 ms. Set to `0` to disable polling
    * (relies solely on `realtime` pushes or explicit `reload()` calls).
+   * A poll that is still running when the next one is due is not doubled.
    */
   pollingIntervalMs?: number;
+  /**
+   * Restrict which flags the Provider surfaces. Every surfaced flag's NAME
+   * reaches the browser, enabled or not, so use this to keep confidential
+   * experiment names on the server. Defaults to "include all".
+   */
+  flagFilter?: (name: string) => boolean;
   /**
    * Enable Flagsmith's realtime push channel (SSE). When `true`,
    * subscriptions listen for server-sent change notifications in
